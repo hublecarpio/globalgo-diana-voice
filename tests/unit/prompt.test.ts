@@ -407,3 +407,26 @@ describe("realtime speech modes", () => {
     expect(prompt).toContain("Cierra siempre con una accion concreta");
   });
 });
+
+describe("birthDateMatches formatos hablados", () => {
+  it("acepta dia y mes sin ceros a la izquierda", async () => {
+    const { birthDateMatches } = await import("../../src/modules/voice/realtime-tools.js");
+    expect(birthDateMatches("1990-01-01", "1 de enero de 1990")).toBe(true);
+    expect(birthDateMatches("1990-01-01", "01/01/1990")).toBe(true);
+    expect(birthDateMatches("1990-01-01", "19900101")).toBe(true);
+  });
+
+  it("acepta año de dos digitos y mes en palabras", async () => {
+    const { birthDateMatches } = await import("../../src/modules/voice/realtime-tools.js");
+    expect(birthDateMatches("1990-01-01", "1 de enero del 90")).toBe(true);
+    expect(birthDateMatches("1985-11-23", "23 de noviembre del 85")).toBe(true);
+    expect(birthDateMatches("1985-09-05", "5 de setiembre de 1985")).toBe(true);
+  });
+
+  it("rechaza fechas que no coinciden", async () => {
+    const { birthDateMatches } = await import("../../src/modules/voice/realtime-tools.js");
+    expect(birthDateMatches("1990-01-01", "5 de marzo de 1990")).toBe(false);
+    expect(birthDateMatches("1990-01-01", "1 de enero de 1991")).toBe(false);
+    expect(birthDateMatches("1990-01-01", "no se cual es")).toBe(false);
+  });
+});

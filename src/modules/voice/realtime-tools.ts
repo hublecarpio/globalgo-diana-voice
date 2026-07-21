@@ -523,12 +523,28 @@ export function realtimeToolDefinitions() {
   ];
 }
 
-function birthDateMatches(customerBirth: Date | string, said: string): boolean {
+const SPANISH_MONTHS: Record<string, number> = {
+  enero: 1, febrero: 2, marzo: 3, abril: 4, mayo: 5, junio: 6,
+  julio: 7, agosto: 8, septiembre: 9, setiembre: 9, octubre: 10, noviembre: 11, diciembre: 12
+};
+
+export function birthDateMatches(customerBirth: Date | string, said: string): boolean {
   const iso = typeof customerBirth === "string" ? customerBirth.slice(0, 10) : customerBirth.toISOString().slice(0, 10);
   const [y, m, d] = iso.split("-");
+  const yy = y.slice(2);
   const digits = said.replace(/\D/g, "");
-  return [`${y}${m}${d}`, `${d}${m}${y}`].some((pattern) => digits.includes(pattern)) ||
-    (digits.includes(y) && digits.includes(m) && digits.includes(d));
+  if ([`${y}${m}${d}`, `${d}${m}${y}`, `${d}${m}${yy}`].some((pattern) => digits.includes(pattern))) return true;
+  if (digits.includes(y) && digits.includes(m) && digits.includes(d)) return true;
+
+  // Formatos hablados: "1 de enero de 1990", "01/01/90", "uno del uno del noventa"
+  // llegan sin ceros a la izquierda o con el mes en palabras.
+  const tokens = said.split(/\D+/).filter(Boolean).map((token) => String(Number(token)));
+  const lower = said.toLowerCase();
+  const monthName = Object.keys(SPANISH_MONTHS).find((name) => lower.includes(name));
+  const dayOk = tokens.includes(String(Number(d)));
+  const monthOk = tokens.includes(String(Number(m))) || (monthName !== undefined && SPANISH_MONTHS[monthName] === Number(m));
+  const yearOk = tokens.includes(String(Number(y))) || tokens.includes(String(Number(yy)));
+  return dayOk && monthOk && yearOk;
 }
 
 export type RealtimeToolResult = { output: string; endCall?: "hangup" | "transfer" };
