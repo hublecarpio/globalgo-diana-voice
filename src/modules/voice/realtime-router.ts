@@ -396,7 +396,7 @@ export function buildRouterInstructions(session: any): string {
     "- HUMANO: pide hablar con una persona, asesor o supervisor. Ej: 'pásame con alguien de carne y hueso'.",
     "- HOSTIL: insultos o agresividad sostenida contra DIANA. Ej: 'ya déjame de fregar', groserías repetidas.",
     "- ENFERMO_SIN_TRABAJO: menciona enfermedad, accidente o que se quedó sin trabajo. Ej: 'estoy internado', 'me botaron del trabajo'.",
-    "- OCUPADO_LUEGO: está ocupado y pide que lo llamen después. Ej: 'estoy manejando, llámame más tarde'. slots: { \"horario\": NORMALIZADO ('mañana en la tardecita' -> 'mañana en la tarde'; incluye dia y franja), \"telefonoWhatsapp\": digitos si dio otro número }.",
+    "- OCUPADO_LUEGO: está ocupado y pide que lo llamen después. Ej: 'estoy manejando, llámame más tarde', 'no tengo tiempo'. slots: { \"horario\": SOLO si dijo EXPLICITAMENTE un dia/franja ('mañana en la tarde'); si solo dice que está ocupado o 'después', NO pongas horario (DIANA se lo preguntará), \"telefonoWhatsapp\": digitos solo si dio otro número }.",
     "- ACEPTA: confirmación genérica a la última pregunta de DIANA. Ej: 'ya', 'está bien', 'de acuerdo', 'dale'.",
     "- RECHAZA: negativa genérica a la última pregunta. Ej: 'no', 'así no', 'no quiero'.",
     "- PREGUNTA_LIBRE: pregunta fuera del guion (ver sección siguiente). slots: { \"texto\", \"respuestaSugerida\" }.",

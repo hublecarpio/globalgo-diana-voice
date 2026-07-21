@@ -68,6 +68,7 @@ const TEXTS = {
   fechaConcreta: "Para dejarlo bien registrado necesito una fecha concreta dentro de las próximas cuarenta y ocho horas. ¿Puedes pagar hoy, mañana o pasado mañana?",
   promesaNoRegistrada: "Disculpa, tuve un problema registrando tu compromiso. Para dejarlo anotado, ¿me repites qué día exacto puedes pagar?",
   agendaNoRegistrada: "Disculpa, no logré agendar la llamada. ¿Me repites qué día y en qué horario te queda mejor?",
+  agendaConfirmada: "Sin problema, te vuelvo a llamar en el horario coordinado. Cualquier cosa nos escribes por WhatsApp. Que estés bien.",
   frecuenciaPreValidacion: "Con gusto lo coordinamos, pero primero necesito confirmar que hablo con la persona correcta.",
   noLlamarPreValidacion: "Entendido, queda registrado; no volveremos a llamar a este número. Que estés bien.",
   enfermoPreValidacion: "Lamento mucho lo que estás pasando. Voy a coordinar para que una persona del equipo te contacte y pueda ayudarte. Cuídate mucho.",
@@ -493,7 +494,9 @@ export class FlowEngine implements FlowEngineApi {
         const telefono = intent.slots?.telefonoWhatsapp;
         if (horario || this.ocupadoPreguntado) {
           const acts: FlowAction[] = [
-            tool("schedule_callback", { scheduled_at: String(horario ?? ""), reason: "Cliente ocupado, pidio ser llamado luego" })
+            tool("schedule_callback", { scheduled_at: String(horario ?? ""), reason: "Cliente ocupado, pidio ser llamado luego" }),
+            // Nunca colgar en silencio: confirmar el acuerdo en voz alta.
+            speak(TEXTS.agendaConfirmada)
           ];
           if (typeof telefono === "string" && telefono) acts.push(tool("update_whatsapp_phone", { phone: telefono }));
           acts.push(HANGUP);
