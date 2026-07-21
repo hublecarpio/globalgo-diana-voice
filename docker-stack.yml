@@ -69,8 +69,11 @@ services:
       VOICE_VAD_EAGERNESS: ${VOICE_VAD_EAGERNESS:-medium}
       VOICE_VAD_SILENCE_MS: ${VOICE_VAD_SILENCE_MS:-320}
       VOICE_VAD_THRESHOLD: ${VOICE_VAD_THRESHOLD:-0.42}
-      VOICE_NOISE_REDUCTION: ${VOICE_NOISE_REDUCTION:-near_field}
+      VOICE_NOISE_REDUCTION: ${VOICE_NOISE_REDUCTION:-far_field}
       VOICE_AUDIO_GATE_ENABLED: ${VOICE_AUDIO_GATE_ENABLED:-true}
+      VOICE_AUDIO_GATE_MODE: ${VOICE_AUDIO_GATE_MODE:-signal}
+      VOICE_RECORDING_ENABLED: ${VOICE_RECORDING_ENABLED:-true}
+      VOICE_RECORDING_DIR: ${VOICE_RECORDING_DIR:-storage/recordings}
       VOICE_AUDIO_MIN_RMS: ${VOICE_AUDIO_MIN_RMS:-260}
       VOICE_AUDIO_NOISE_MULTIPLIER: ${VOICE_AUDIO_NOISE_MULTIPLIER:-1.8}
       VOICE_AUDIO_SPEECH_START_FRAMES: ${VOICE_AUDIO_SPEECH_START_FRAMES:-2}
@@ -136,6 +139,8 @@ services:
       WHATSAPP_CLOUD_PHONE_NUMBER_ID: ${WHATSAPP_CLOUD_PHONE_NUMBER_ID:-}
       WHATSAPP_CLOUD_API_VERSION: ${WHATSAPP_CLOUD_API_VERSION:-v20.0}
       CORS_ORIGIN: ${CORS_ORIGIN:-https://diana.globalgo.site}
+    volumes:
+      - diana-storage:/app/storage
     networks: [diana, web]
     deploy:
       replicas: 1
@@ -251,6 +256,7 @@ services:
 volumes:
   postgres-data:
   redis-data:
+  diana-storage:
 
 networks:
   diana:

@@ -302,6 +302,46 @@ describe("realtime DOCUMENT_STRICT invariants (a-q)", () => {
   });
 });
 
+describe("apego textual anti-repeticion (agente D)", () => {
+  const strictPrompt = buildRealtimeInstructions(makeSession({ currentOverdueInstallments: 3, delinquencyStage: 2 }));
+
+  it("el gancho completo se dice una sola vez y 'alo' posterior solo repite la ultima pregunta pendiente", () => {
+    expect(strictPrompt).toContain("## Si el cliente no te escucha o pregunta quien eres");
+    expect(strictPrompt).toContain("El gancho completo se dice UNA sola vez en toda la llamada");
+    expect(strictPrompt).toContain("responde solo 'Si, te escucho' y repite UNICAMENTE la ultima pregunta pendiente");
+    expect(strictPrompt).toContain("NUNCA vuelvas a decir el gancho completo");
+    expect(strictPrompt).toContain("solo si el cliente pidio explicitamente que repitas todo");
+  });
+
+  it("quien eres se responde con la identificacion corta y sin frases inventadas tipo 'Es por seguridad'", () => {
+    expect(strictPrompt).toContain("'Soy Diana, del equipo de Global Go' y retoma la pregunta pendiente");
+    expect(strictPrompt).toContain("PROHIBIDO inventar frases de relleno o justificaciones que no esten en el guion, tipo 'Es por seguridad'");
+  });
+
+  it("el cierre por datos cruzados es el texto literal exacto del provider mock, seguido de finalizar_llamada", () => {
+    expect(strictPrompt).toContain('"Disculpa la molestia, parece que tengo los datos cruzados. Voy a verificar y te contacto luego."');
+    expect(strictPrompt).toContain("el UNICO texto permitido para ese cierre");
+    expect(strictPrompt).toContain("Dilo y usa finalizar_llamada de inmediato");
+    expect(strictPrompt).toContain("NO parafrasees ese cierre por datos cruzados");
+  });
+
+  it("la regla general de literalidad 'tal cual' abre las reglas duras", () => {
+    const rule = "- Cuando una instruccion diga 'tal cual', pronuncia el texto EXACTO, sin añadir muletillas, nombres ni frases alrededor.";
+    const hardRulesAt = strictPrompt.indexOf("## Reglas duras");
+    const ruleAt = strictPrompt.indexOf(rule);
+    expect(hardRulesAt).toBeGreaterThan(-1);
+    expect(ruleAt).toBeGreaterThan(hardRulesAt);
+    // Primera regla del bloque: aparece antes que cualquier otra regla dura.
+    expect(ruleAt - hardRulesAt).toBeLessThan(120);
+  });
+
+  it("el modo demo tambien lleva la guardia anti-repeticion", () => {
+    const demo = buildRealtimeInstructions(makeSession({}, { speechMode: "NAME_ONLY_DEMO" }));
+    expect(demo).toContain("## Si el cliente no te escucha o pregunta quien eres");
+    expect(demo).toContain("El gancho completo se dice UNA sola vez en toda la llamada");
+  });
+});
+
 describe("realtime speech modes", () => {
   it("includes customer data and history in the strict prompt", () => {
     const session = makeSession({

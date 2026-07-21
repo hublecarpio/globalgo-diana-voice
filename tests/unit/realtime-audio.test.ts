@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   AudioNoiseGate,
@@ -8,6 +11,13 @@ import {
   computePrebufferBytes,
   frameRms
 } from "../../src/modules/voice/audio-processing.js";
+import { SessionRecorder, buildWavHeader } from "../../src/modules/voice/voice-recording.js";
+import {
+  SPEECH_LIKELY_WINDOW_MS,
+  gateEmissionHasSignal,
+  resolveGateMode,
+  speechLikelyWithin
+} from "../../src/modules/voice/realtime-session.js";
 
 const GATE_OPTIONS = {
   enabled: true,
@@ -150,5 +160,155 @@ describe("computeFramesDue (reloj absoluto de reproduccion)", () => {
 
   it("no devuelve valores negativos si el reloj aun no avanza", () => {
     expect(computeFramesDue(10_000, 9_000)).toBe(0);
+  });
+});
+
+describe("gate en modo signal (helpers puros)", () => {
+  it("VOICE_AUDIO_GATE_ENABLED=false equivale a modo off", () => {
+    expect(resolveGateMode(false, "signal")).toBe("off");
+    expect(resolveGateMode(false, "feed")).toBe("off");
+    expect(resolveGateMode(true, "signal")).toBe("signal");
+    expect(resolveGateMode(true, "feed")).toBe("feed");
+    expect(resolveGateMode(true, "off")).toBe("off");
+  });
+
+  it("detecta voz confirmada solo cuando el gate emite frames con senal", () => {
+    expect(gateEmissionHasSignal([])).toBe(false);
+    expect(gateEmissionHasSignal([Buffer.alloc(SLIN_FRAME_BYTES)])).toBe(false); // silencio sintetico
+    expect(gateEmissionHasSignal([Buffer.alloc(SLIN_FRAME_BYTES), loudFrame()])).toBe(true);
+  });
+
+  it("la emision del gate al confirmar habla cuenta como senal (frames originales recuperados)", () => {
+    const gate = new AudioNoiseGate(GATE_OPTIONS);
+    expect(gateEmissionHasSignal(gate.process(loudFrame()))).toBe(false); // retenido, aun sin confirmar
+    expect(gateEmissionHasSignal(gate.process(loudFrame()))).toBe(true); // confirmado: pending + actual
+  });
+
+  it("speechLikely respeta la ventana de ~500ms y arranca en false", () => {
+    const now = 100_000;
+    expect(speechLikelyWithin(0, now)).toBe(false); // sin voz confirmada jamas
+    expect(speechLikelyWithin(now - 100, now)).toBe(true);
+    expect(speechLikelyWithin(now - SPEECH_LIKELY_WINDOW_MS, now)).toBe(true);
+    expect(speechLikelyWithin(now - SPEECH_LIKELY_WINDOW_MS - 1, now)).toBe(false);
+  });
+});
+
+describe("SessionRecorder (grabacion dual WAV)", () => {
+  function makeTempDir() {
+    return fs.mkdtempSync(path.join(os.tmpdir(), "diana-rec-"));
+  }
+
+  function readWav(filePath: string) {
+    const raw = fs.readFileSync(filePath);
+    return {
+      raw,
+      riffTag: raw.toString("ascii", 0, 4),
+      riffSize: raw.readUInt32LE(4),
+      waveTag: raw.toString("ascii", 8, 12),
+      audioFormat: raw.readUInt16LE(20),
+      channels: raw.readUInt16LE(22),
+      sampleRate: raw.readUInt32LE(24),
+      byteRate: raw.readUInt32LE(28),
+      bitsPerSample: raw.readUInt16LE(34),
+      dataTag: raw.toString("ascii", 36, 40),
+      dataSize: raw.readUInt32LE(40)
+    };
+  }
+
+  it("la cabecera placeholder es un WAV PCM16 mono 8k valido", () => {
+    const header = buildWavHeader(0);
+    expect(header.length).toBe(44);
+    expect(header.toString("ascii", 0, 4)).toBe("RIFF");
+    expect(header.readUInt32LE(4)).toBe(36);
+    expect(header.readUInt32LE(24)).toBe(8000);
+    expect(header.readUInt32LE(40)).toBe(0);
+  });
+
+  it("escribe los tres WAV y corrige RIFF/data con los tamanos reales al cerrar", async () => {
+    const baseDir = makeTempDir();
+    const now = () => new Date("2026-07-20T15:00:00.000Z");
+    const recorder = new SessionRecorder("sesion-test", { enabled: true, baseDir, now });
+
+    const rawFrames = 5;
+    const outFrames = 3;
+    for (let index = 0; index < rawFrames; index += 1) {
+      const frame = Buffer.alloc(SLIN_FRAME_BYTES, index + 1);
+      recorder.writeInboundRaw(frame);
+      recorder.writeInboundFed(frame);
+    }
+    for (let index = 0; index < outFrames; index += 1) recorder.writeOutbound(Buffer.alloc(SLIN_FRAME_BYTES, 7));
+
+    const result = await recorder.close();
+    const dir = path.resolve(baseDir, "2026-07-20", "sesion-test");
+    expect(result.files.sort()).toEqual([
+      path.join(dir, "inbound-fed.wav"),
+      path.join(dir, "inbound-raw.wav"),
+      path.join(dir, "outbound.wav")
+    ].sort());
+
+    const inboundBytes = rawFrames * SLIN_FRAME_BYTES;
+    const outboundBytes = outFrames * SLIN_FRAME_BYTES;
+    expect(result.bytes).toBe(inboundBytes * 2 + outboundBytes + 3 * 44);
+
+    for (const [file, dataBytes] of [
+      ["inbound-raw.wav", inboundBytes],
+      ["inbound-fed.wav", inboundBytes],
+      ["outbound.wav", outboundBytes]
+    ] as const) {
+      const wav = readWav(path.join(dir, file));
+      expect(wav.riffTag).toBe("RIFF");
+      expect(wav.waveTag).toBe("WAVE");
+      expect(wav.dataTag).toBe("data");
+      expect(wav.audioFormat).toBe(1);
+      expect(wav.channels).toBe(1);
+      expect(wav.sampleRate).toBe(8000);
+      expect(wav.byteRate).toBe(16_000);
+      expect(wav.bitsPerSample).toBe(16);
+      expect(wav.dataSize).toBe(dataBytes);
+      expect(wav.riffSize).toBe(wav.raw.length - 8);
+      expect(wav.raw.length).toBe(44 + dataBytes);
+    }
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  });
+
+  it("no crea archivos para canales sin audio", async () => {
+    const baseDir = makeTempDir();
+    const recorder = new SessionRecorder("solo-inbound", { enabled: true, baseDir });
+    recorder.writeInboundRaw(Buffer.alloc(SLIN_FRAME_BYTES, 3));
+    recorder.writeInboundFed(Buffer.alloc(SLIN_FRAME_BYTES, 3));
+
+    const result = await recorder.close();
+    expect(result.files).toHaveLength(2);
+    expect(result.files.some((file) => file.endsWith("outbound.wav"))).toBe(false);
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  });
+
+  it("es un no-op total cuando la grabacion esta deshabilitada", async () => {
+    const baseDir = makeTempDir();
+    const recorder = new SessionRecorder("apagado", { enabled: false, baseDir });
+    recorder.writeInboundRaw(Buffer.alloc(SLIN_FRAME_BYTES, 9));
+    recorder.writeInboundFed(Buffer.alloc(SLIN_FRAME_BYTES, 9));
+    recorder.writeOutbound(Buffer.alloc(SLIN_FRAME_BYTES, 9));
+
+    const result = await recorder.close();
+    expect(result).toEqual({ files: [], bytes: 0 });
+    expect(fs.readdirSync(baseDir)).toEqual([]); // ni siquiera crea el arbol de carpetas
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  });
+
+  it("ignora escrituras despues de close sin romper", async () => {
+    const baseDir = makeTempDir();
+    const recorder = new SessionRecorder("post-close", { enabled: true, baseDir });
+    recorder.writeInboundRaw(Buffer.alloc(SLIN_FRAME_BYTES, 1));
+    const first = await recorder.close();
+    expect(first.files).toHaveLength(1);
+
+    recorder.writeInboundRaw(Buffer.alloc(SLIN_FRAME_BYTES, 2)); // no debe lanzar ni escribir
+    const again = await recorder.close();
+    expect(again).toEqual({ files: [], bytes: 0 });
+
+    const wavPath = first.files[0];
+    expect(fs.readFileSync(wavPath).length).toBe(44 + SLIN_FRAME_BYTES);
+    fs.rmSync(baseDir, { recursive: true, force: true });
   });
 });

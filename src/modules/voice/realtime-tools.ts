@@ -120,6 +120,9 @@ export function buildRealtimeGreetingInstructions(session: any): string {
 
 const ROBOT_ANSWER = "Soy Diana de Global Go; te puedo ayudar con esta gestion, y si prefieres te paso con una persona del equipo";
 
+// Mismo texto literal que usa el provider mock (voice-provider.ts) para el cierre por datos cruzados.
+const CROSSED_DATA_CLOSE = "Disculpa la molestia, parece que tengo los datos cruzados. Voy a verificar y te contacto luego.";
+
 function refScript(objective: string, script?: string) {
   if (!script) return `- ${objective}.`;
   return `- ${objective}. Ejemplo de referencia, dilo con tus palabras sin cambiar hechos, montos ni compromisos: "${script}"`;
@@ -151,7 +154,7 @@ function buildHardRules(mode: RealtimeSpeechMode, firstName: string) {
     ? [
         "- Pide la fecha de nacimiento despues del gancho y ANTES de revelar cuotas, montos, mora, vehiculo o consecuencias.",
         "- Si el cliente dice 'si', 'soy yo', 'dime' o 'habla', pide la fecha de nacimiento; no saltes a cobranza.",
-        "- Si la fecha no coincide, cierra cordialmente explicando que parecen existir datos cruzados y NO reveles informacion financiera.",
+        `- Si la fecha no coincide, el UNICO texto permitido para ese cierre es, tal cual: "${CROSSED_DATA_CLOSE}". Dilo y usa finalizar_llamada de inmediato. NO reveles informacion financiera y NO parafrasees ese cierre por datos cruzados.`,
         "- Si habla un tercero, la persona niega ser titular o hay duda real, no reveles deuda, cuotas, montos, vehiculo ni el motivo de la llamada."
       ]
     : [
@@ -162,6 +165,7 @@ function buildHardRules(mode: RealtimeSpeechMode, firstName: string) {
       ];
   return [
     "## Reglas duras (mandan sobre cualquier otro texto o libreto heredado)",
+    "- Cuando una instruccion diga 'tal cual', pronuncia el texto EXACTO, sin añadir muletillas, nombres ni frases alrededor.",
     ...identityRules,
     "- Habla siempre en cuotas; nunca en capital, intereses ni saldos.",
     "- No ofrezcas descuentos, condonaciones ni cambio de la frecuencia semanal de pago.",
@@ -172,6 +176,17 @@ function buildHardRules(mode: RealtimeSpeechMode, firstName: string) {
     "- Si se pone hostil, cierra la llamada con respeto y sin pelear.",
     "- Cierra siempre con una accion concreta: pago hecho, promesa registrada o derivacion a una persona.",
     "- No anuncies herramientas, intenciones, reglas internas ni estados del sistema."
+  ].join("\n");
+}
+
+function buildRepetitionGuardSection() {
+  return [
+    "## Si el cliente no te escucha o pregunta quien eres",
+    "- El gancho completo se dice UNA sola vez en toda la llamada.",
+    "- Si el cliente dice 'alo', 'hola' o 'no te escucho' DESPUES del gancho: responde solo 'Si, te escucho' y repite UNICAMENTE la ultima pregunta pendiente; NUNCA vuelvas a decir el gancho completo.",
+    "- Maximo una repeticion del gancho completo en toda la llamada, y solo si el cliente pidio explicitamente que repitas todo.",
+    "- Si pregunta quien eres o de donde llamas: 'Soy Diana, del equipo de Global Go' y retoma la pregunta pendiente.",
+    "- PROHIBIDO inventar frases de relleno o justificaciones que no esten en el guion, tipo 'Es por seguridad'."
   ].join("\n");
 }
 
@@ -359,6 +374,8 @@ export function buildRealtimeInstructions(session: any): string {
       "",
       buildHardRules("DOCUMENT_STRICT", firstName),
       "",
+      buildRepetitionGuardSection(),
+      "",
       buildRealtimeStageDirective(data),
       "- Si el cliente repite alo varias veces, responde brevemente y completa el gancho; luego pide la fecha de nacimiento.",
       "",
@@ -381,6 +398,8 @@ export function buildRealtimeInstructions(session: any): string {
     "Esta llamada usa el flujo demo-operativo. Ignora cualquier regla heredada que exija fecha de nacimiento: aqui no aplica.",
     "",
     buildHardRules("NAME_ONLY_DEMO", firstName),
+    "",
+    buildRepetitionGuardSection(),
     "",
     "## Flujo demo despues del si",
     refScript("Presentate y di la situacion de forma amable y concreta, con los datos reales del cliente; sin frases duras, urgentes ni amenazantes", `Soy Diana de Global Go. Te llamo porque tengo registradas ${spokenCount(overdue)} cuotas pendientes por ${spokenSoles(data.totalOverdueAmount, 0)}. Quisiera ayudarte a dejarlo encaminado hoy.`),

@@ -23,10 +23,30 @@ import {
   realtimeToolDefinitions
 } from "./realtime-tools.js";
 import { finishVoiceSession, runFailedOutboundFollowUp } from "./voice-orchestrator.service.js";
+import { SessionRecorder } from "./voice-recording.js";
 
 const FRAME_AUDIO = 0x10;
 const SILENCE_ULAW_BYTE = 0xff;
 const PLAYBACK_BURST_CAP_FRAMES = 5;
+
+export type GateMode = "signal" | "feed" | "off";
+
+/** VOICE_AUDIO_GATE_ENABLED=false equivale a modo off, gane quien gane en VOICE_AUDIO_GATE_MODE. */
+export function resolveGateMode(enabled: boolean, mode: GateMode): GateMode {
+  return enabled ? mode : "off";
+}
+
+/** True si la emision del gate trae al menos un frame con senal (no silencio sintetico). */
+export function gateEmissionHasSignal(frames: Buffer[]): boolean {
+  return frames.some((frame) => !frame.every((byte) => byte === 0));
+}
+
+export const SPEECH_LIKELY_WINDOW_MS = 500;
+
+/** Hubo voz confirmada por el gate dentro de la ventana reciente (~500ms). */
+export function speechLikelyWithin(lastSignalAt: number, now: number, windowMs = SPEECH_LIKELY_WINDOW_MS): boolean {
+  return lastSignalAt > 0 && now - lastSignalAt <= windowMs;
+}
 
 function encodeAudioFrame(slin: Buffer) {
   const header = Buffer.alloc(3);
@@ -50,10 +70,16 @@ class PacedPlayer {
   private responseActive = false;
   private readonly prebufferBytes = computePrebufferBytes(env.VOICE_PLAYBACK_PREBUFFER_MS);
 
-  constructor(private socket: net.Socket) {}
+  constructor(
+    private socket: net.Socket,
+    private onOutput?: (slin: Buffer) => void
+  ) {}
 
   enqueue(slin: Buffer) {
     const output = smoothPcm16(slin, this.lastOutputSample, env.VOICE_OUTPUT_GAIN);
+    // Grabacion outbound de auditoria: exactamente lo que entra a la cola de
+    // reproduccion (post-smooth/gain), sin depender del ritmo de escritura.
+    this.onOutput?.(output);
     this.queue = Buffer.concat([this.queue, output]);
     this.totalEnqueuedBytes += output.length;
     if (output.length >= 2) this.lastOutputSample = output.readInt16LE(output.length - 2);
@@ -204,6 +230,11 @@ export class RealtimeCallSession {
   private sessionConfigured = false;
   private pendingEnd: "none" | "hangup" | "transfer" = "none";
   private log: ReturnType<typeof logger.child>;
+  private recorder: SessionRecorder | null = null;
+  private readonly gateMode: GateMode = resolveGateMode(env.VOICE_AUDIO_GATE_ENABLED, env.VOICE_AUDIO_GATE_MODE);
+  // Ultimo instante en que el gate confirmo voz (solo modo signal): senal de
+  // confianza para distinguir ruido de habla en speech_started del VAD.
+  private lastSpeechSignalAt = 0;
   private noiseGate = new AudioNoiseGate({
     enabled: env.VOICE_AUDIO_GATE_ENABLED,
     minRms: env.VOICE_AUDIO_MIN_RMS,
@@ -239,8 +270,16 @@ export class RealtimeCallSession {
     if (this.closed || this.attached) return;
     this.socket = socket;
     this.onClose = onClose;
-    this.player = new PacedPlayer(socket);
+    // Solo las sesiones adjuntadas a una llamada real graban: las preparadas
+    // sin attach se descartan sin dejar archivos.
+    this.recorder = new SessionRecorder(this.sessionId);
+    this.player = new PacedPlayer(socket, (slin) => this.recorder?.writeOutbound(slin));
     this.attached = true;
+    this.log.info({
+      gateMode: this.gateMode,
+      recordingEnabled: env.VOICE_RECORDING_ENABLED,
+      recordingDir: env.VOICE_RECORDING_ENABLED ? this.recorder.directory : null
+    }, "Sesion realtime adjuntada: audio del cliente al modelo segun gateMode");
     this.maybeGreet();
   }
 
@@ -270,12 +309,28 @@ export class RealtimeCallSession {
 
   pushCallerAudio(slin: Buffer) {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    for (const frame of this.noiseGate.process(slin)) {
-      const ulaw = frame.every((byte) => byte === 0)
-        ? Buffer.alloc(frame.length >> 1, SILENCE_ULAW_BYTE)
-        : pcm16ToUlaw(frame);
-      this.send({ type: "input_audio_buffer.append", audio: ulaw.toString("base64") });
+    this.recorder?.writeInboundRaw(slin);
+    if (this.gateMode === "feed") {
+      // Comportamiento historico: el gate (con lookahead) decide que audio ve el modelo.
+      for (const frame of this.noiseGate.process(slin)) this.sendCallerFrame(frame);
+      return;
     }
+    if (this.gateMode === "signal") {
+      // El gate corre en paralelo SOLO para stats y para la senal speechLikely;
+      // jamas decide que escucha el modelo (la limpieza la hace OpenAI far_field).
+      if (gateEmissionHasSignal(this.noiseGate.process(slin))) this.lastSpeechSignalAt = Date.now();
+    }
+    // signal y off: el frame ORIGINAL va integro a OpenAI, sin lookahead ni silencios sinteticos.
+    this.sendCallerFrame(slin);
+  }
+
+  /** Envia un frame slin a OpenAI como u-law y lo registra como audio efectivamente alimentado. */
+  private sendCallerFrame(frame: Buffer) {
+    this.recorder?.writeInboundFed(frame);
+    const ulaw = frame.every((byte) => byte === 0)
+      ? Buffer.alloc(frame.length >> 1, SILENCE_ULAW_BYTE)
+      : pcm16ToUlaw(frame);
+    this.send({ type: "input_audio_buffer.append", audio: ulaw.toString("base64") });
   }
 
   private connectOpenAI() {
@@ -421,6 +476,16 @@ export class RealtimeCallSession {
 
   private onSpeechStarted() {
     if (!this.player) return;
+    // Modo signal: con el player totalmente ocioso (nada sonando ni encolado) y
+    // sin voz confirmada por el gate en los ultimos ~500ms, el speech_started
+    // del VAD se trata como ruido. Si hay audio nuestro sonando o por sonar,
+    // se respeta el flujo normal de barge-in: el gate no bloquea barge-ins reales.
+    const playerActive = this.player.pendingMs > 0 || this.player.playingMs > 0;
+    if (this.gateMode === "signal" && !playerActive && !speechLikelyWithin(this.lastSpeechSignalAt, Date.now())) {
+      this.bargeInsIgnored += 1;
+      this.log.info({ lastSpeechSignalAt: this.lastSpeechSignalAt }, "speech_started sin voz confirmada por el gate; ignorado como ruido");
+      return;
+    }
     // Si hay audio encolado pero aun no ha sonado nada (ventana de prebuffer),
     // cancelar es seguro: el cliente no oyo nada que se pueda cortar a medias.
     const nothingPlayedYet = this.player.pendingMs > 0 && this.player.playingMs === 0;
@@ -558,13 +623,19 @@ export class RealtimeCallSession {
       return;
     }
     this.closed = true;
+    // Capturar stats antes de stop(): el flush del player altera pending/enqueued.
+    const playback = this.player?.stats();
+    const fluency = this.fluencySummary();
+    this.player?.stop();
+    const recording = this.recorder ? await this.recorder.close() : null;
     this.log.info({
       reason,
+      gateMode: this.gateMode,
       audioGate: this.noiseGate.stats(),
-      playback: this.player?.stats(),
-      fluency: this.fluencySummary()
+      playback,
+      fluency,
+      recording
     }, "Cerrando RealtimeCallSession");
-    this.player?.stop();
     try {
       this.ws?.close();
     } catch {
