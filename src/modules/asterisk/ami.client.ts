@@ -161,10 +161,13 @@ export async function originateAsteriskCall(input: OriginateInput) {
   const dialNumber = normalizeOutboundPhoneNumber(input.phoneNumber);
   const originateChannel = buildOriginateChannel(dialNumber);
   const callerId = `"${env.ASTERISK_CALLER_ID}" <${env.ASTERISK_CALLER_ID}>`;
+  // Doble guion bajo = variable HEREDABLE: el canal real del cliente (el PJSIP
+  // que marca [diana-local]) tambien porta DIANA_SESSION_ID, para poder
+  // redirigir ESE canal (no la pata Local) al transferir al operador.
   const variables = [
     input.customerId ? `DIANA_CUSTOMER_ID=${input.customerId}` : undefined,
     input.callId ? `DIANA_CALL_ID=${input.callId}` : undefined,
-    `DIANA_SESSION_ID=${input.sessionId}`,
+    `__DIANA_SESSION_ID=${input.sessionId}`,
     `DIANA_DIAL_NUMBER=${dialNumber}`,
     `DIANA_ORIGINAL_NUMBER=${input.phoneNumber}`
   ].filter(Boolean).join(",");
@@ -255,6 +258,7 @@ export async function findChannelForSession(sessionId: string): Promise<string |
       .map((message) => amiField(message, "Channel"))
       .filter((name): name is string => Boolean(name));
 
+    const matches: string[] = [];
     for (const channel of channels) {
       writeAmiAction(socket, {
         Action: "Getvar",
@@ -263,9 +267,13 @@ export async function findChannelForSession(sessionId: string): Promise<string |
         ActionID: `getvar-${randomUUID()}`
       });
       const response = await readAmiResponse(socket, 4_000).catch(() => null);
-      if (response && amiField(response.raw, "Value") === sessionId) return channel;
+      if (response && amiField(response.raw, "Value") === sessionId) matches.push(channel);
     }
-    return null;
+    if (matches.length === 0) return null;
+    // Preferir el canal REAL del cliente (endpoint PJSIP/SIP), no la pata Local
+    // que corre AudioSocket: redirigir el Local dejaria al cliente sin par y lo
+    // colgaria. Fallback al primero (modo direct, sin Local).
+    return matches.find((name) => !/^Local\//i.test(name)) ?? matches[0];
   } finally {
     writeAmiAction(socket, { Action: "Logoff", ActionID: `logoff-${randomUUID()}` });
     socket.end();
