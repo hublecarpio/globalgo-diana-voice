@@ -226,7 +226,17 @@ export async function transcribePcm16leBase64(input: { audioBase64: string; samp
   });
 }
 
-export async function synthesizeSpeech(input: { text: string; voice?: string; responseFormat?: "mp3" | "wav" | "pcm"; instructions?: string }) {
+export async function synthesizeSpeech(input: {
+  text: string;
+  voice?: string;
+  responseFormat?: "mp3" | "wav" | "pcm";
+  instructions?: string;
+  /** Fuerza un proveedor concreto (p.ej. pre-render de guiones con Cartesia). Si se omite, se resuelve por env como siempre. */
+  provider?: "cartesia" | "openai" | "edge";
+}) {
+  if (input.provider === "cartesia") return synthesizeCartesiaSpeech(input);
+  if (input.provider === "openai") return synthesizeOpenAiSpeech(input);
+  if (input.provider === "edge") return synthesizeEdgeSpeech(input);
   if (env.TTS_PROVIDER === "edge") return synthesizeEdgeSpeech(input);
   if (env.TTS_PROVIDER === "cartesia") return synthesizeCartesiaSpeech(input);
   if (env.TTS_PROVIDER === "auto") {

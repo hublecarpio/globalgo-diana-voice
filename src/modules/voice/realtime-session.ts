@@ -24,6 +24,7 @@ import {
 } from "./realtime-tools.js";
 import { finishVoiceSession, runFailedOutboundFollowUp } from "./voice-orchestrator.service.js";
 import { SessionRecorder } from "./voice-recording.js";
+import { RealtimeFlowRouter, buildFlowSessionConfig, createRealtimeFlowRouter, isFlowMode } from "./realtime-router.js";
 
 const FRAME_AUDIO = 0x10;
 const SILENCE_ULAW_BYTE = 0xff;
@@ -229,6 +230,11 @@ export class RealtimeCallSession {
   private greeted = false;
   private sessionConfigured = false;
   private pendingEnd: "none" | "hangup" | "transfer" = "none";
+  // Modo flow (VOICE_ORCHESTRATION_MODE=flow): la IA solo clasifica; el audio
+  // sale de bloques pre-renderizados via RealtimeFlowRouter. En generative es
+  // null y ningun camino nuevo se ejecuta.
+  private readonly flowMode = isFlowMode();
+  private flowRouter: RealtimeFlowRouter | null = null;
   private log: ReturnType<typeof logger.child>;
   private recorder: SessionRecorder | null = null;
   private readonly gateMode: GateMode = resolveGateMode(env.VOICE_AUDIO_GATE_ENABLED, env.VOICE_AUDIO_GATE_MODE);
@@ -374,6 +380,19 @@ export class RealtimeCallSession {
       ? { type: "semantic_vad", eagerness: env.VOICE_VAD_EAGERNESS }
       : { type: "server_vad", silence_duration_ms: env.VOICE_VAD_SILENCE_MS, prefix_padding_ms: 160, threshold: env.VOICE_VAD_THRESHOLD };
 
+    const audioInput = {
+      format: { type: "audio/pcmu" },
+      ...(env.VOICE_NOISE_REDUCTION !== "off" ? { noise_reduction: { type: env.VOICE_NOISE_REDUCTION } } : {}),
+      transcription: { model: env.REALTIME_TRANSCRIBE_MODEL, language: env.REALTIME_TRANSCRIBE_LANGUAGE },
+      turn_detection: turnDetection
+    };
+
+    if (this.flowMode) {
+      // Modo router: mismo audio.input, salida solo texto y tool unica `clasificar`.
+      this.send({ type: "session.update", session: buildFlowSessionConfig(this.session, audioInput) });
+      return;
+    }
+
     this.send({
       type: "session.update",
       session: {
@@ -382,12 +401,7 @@ export class RealtimeCallSession {
         reasoning: { effort: env.OPENAI_REALTIME_REASONING_EFFORT },
         instructions: buildRealtimeInstructions(this.session),
         audio: {
-          input: {
-            format: { type: "audio/pcmu" },
-            ...(env.VOICE_NOISE_REDUCTION !== "off" ? { noise_reduction: { type: env.VOICE_NOISE_REDUCTION } } : {}),
-            transcription: { model: env.REALTIME_TRANSCRIBE_MODEL, language: env.REALTIME_TRANSCRIBE_LANGUAGE },
-            turn_detection: turnDetection
-          },
+          input: audioInput,
           output: buildRealtimeOutputAudioConfig()
         },
         tools: realtimeToolDefinitions(),
@@ -413,18 +427,21 @@ export class RealtimeCallSession {
         this.suppressAudioUntilNextResponse = false;
         break;
       case "input_audio_buffer.speech_started":
-        this.onSpeechStarted();
+        if (this.flowMode) this.flowRouter?.onSpeechStarted();
+        else this.onSpeechStarted();
         break;
       case "input_audio_buffer.speech_stopped":
         this.turnStartedAt = Date.now();
         this.awaitingFirstAudioDelta = true;
+        if (this.flowMode) this.flowRouter?.onSpeechStopped();
         break;
       case "conversation.item.input_audio_transcription.completed":
         if (msg.transcript) await persistRealtimeTurn(this.session, { userText: msg.transcript });
         break;
       case "response.output_audio.delta":
       case "response.audio.delta":
-        this.onAudioDelta(msg);
+        // En flow el modelo es solo texto; cualquier delta de audio inesperado se descarta.
+        if (!this.flowMode) this.onAudioDelta(msg);
         break;
       case "response.output_audio.done":
       case "response.audio.done":
@@ -436,9 +453,11 @@ export class RealtimeCallSession {
         if (msg.transcript) await persistRealtimeTurn(this.session, { assistantText: msg.transcript });
         break;
       case "response.function_call_arguments.done":
-        await this.onToolCall(msg);
+        if (this.flowMode) await this.flowRouter?.onFunctionCall(msg);
+        else await this.onToolCall(msg);
         break;
       case "response.done":
+        if (this.flowMode) await this.flowRouter?.onResponseDone(msg);
         this.player?.setResponseActive(false);
         this.player?.startDraining();
         this.currentItemId = null;
@@ -525,12 +544,39 @@ export class RealtimeCallSession {
   }
 
   private greet() {
+    if (this.flowMode) {
+      // onCallStart del FlowEngine: el opener pre-renderizado suena de inmediato
+      // (ya materializado durante el ring por prematerializeForCustomer).
+      this.startFlowRouter();
+      return;
+    }
     this.send({
       type: "response.create",
       response: {
         instructions: buildRealtimeGreetingInstructions(this.session)
       }
     });
+  }
+
+  private startFlowRouter() {
+    if (!this.flowRouter) {
+      this.flowRouter = createRealtimeFlowRouter(this.session, {
+        enqueuePcm: (pcm) => {
+          this.player?.enqueue(pcm);
+          // Bloques cortos pueden no llegar al prebuffer: drenar siempre.
+          this.player?.startDraining();
+        },
+        flushPlayback: () => this.player?.flush(),
+        playbackBusy: () => !!this.player && (this.player.pendingMs > 0 || this.player.playingMs > 0),
+        sendEvent: (event) => this.send(event),
+        runTool: (name, args) => handleRealtimeTool(this.session, name, args),
+        persistDianaText: (text) => persistRealtimeTurn(this.session, { assistantText: text }),
+        persistToolTurn: (name) => persistRealtimeTurn(this.session, { toolName: name, assistantText: `[tool:${name}]` }),
+        requestEnd: (action) => this.afterFarewell(action),
+        log: this.log
+      });
+    }
+    this.flowRouter.onCallStart().catch((error) => this.log.error({ error }, "flow: onCallStart fallo"));
   }
 
   private async onToolCall(msg: any) {
@@ -626,6 +672,8 @@ export class RealtimeCallSession {
     // Capturar stats antes de stop(): el flush del player altera pending/enqueued.
     const playback = this.player?.stats();
     const fluency = this.fluencySummary();
+    const flow = this.flowRouter?.summary() ?? null;
+    this.flowRouter?.dispose();
     this.player?.stop();
     const recording = this.recorder ? await this.recorder.close() : null;
     this.log.info({
@@ -634,6 +682,7 @@ export class RealtimeCallSession {
       audioGate: this.noiseGate.stats(),
       playback,
       fluency,
+      ...(flow ? { flow } : {}),
       recording
     }, "Cerrando RealtimeCallSession");
     try {

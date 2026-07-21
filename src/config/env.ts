@@ -64,6 +64,8 @@ const envSchema = z.object({
   VOICE_NOISE_REDUCTION: z.enum(["near_field", "far_field", "off"]).default("near_field"),
   VOICE_AUDIO_GATE_ENABLED: envBoolean.default(true),
   VOICE_AUDIO_GATE_MODE: z.enum(["signal", "feed", "off"]).default("signal"),
+  VOICE_ORCHESTRATION_MODE: z.enum(["generative", "flow"]).default("generative"),
+  SCRIPT_AUDIO_DIR: z.string().default("storage/scripts"),
   VOICE_RECORDING_ENABLED: envBoolean.default(true),
   VOICE_RECORDING_DIR: z.string().default("storage/recordings"),
   VOICE_AUDIO_MIN_RMS: z.coerce.number().default(260),

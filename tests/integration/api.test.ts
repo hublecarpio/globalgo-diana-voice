@@ -47,6 +47,14 @@ vi.mock("../../src/config/database.js", () => ({ prisma: prismaMock }));
 const portfolioMock = vi.hoisted(() => ({ query: vi.fn() }));
 vi.mock("../../src/modules/portfolio/external-portfolio.service.js", () => ({ queryExternalPortfolio: portfolioMock.query }));
 
+const scriptServiceMock = vi.hoisted(() => ({
+  listScriptBlocks: vi.fn(),
+  getScriptBlock: vi.fn(),
+  upsertScriptBlock: vi.fn(),
+  renderScriptBlock: vi.fn()
+}));
+vi.mock("../../src/modules/scripts/script.service.js", () => scriptServiceMock);
+
 const customerId = "11111111-1111-4111-8111-111111111111";
 const callId = "22222222-2222-4222-8222-222222222222";
 const campaignId = "33333333-3333-4333-8333-333333333333";
@@ -672,5 +680,152 @@ describe("DIANA API", () => {
     expect(greeting).toContain("Global Go");
     expect(greeting).not.toContain("3 cuotas");
     expect(greeting).not.toContain("720.00 soles");
+  });
+});
+
+describe("scripts API", () => {
+  const blockId = "55555555-5555-4555-8555-555555555555";
+  const baseBlock = {
+    id: blockId,
+    key: "t2.opener",
+    stage: 2,
+    etapa: "APERTURA",
+    variant: 1,
+    text: "Hola [Nombre], te llamo de Global Go.",
+    audioPath: null,
+    audioStatus: "PENDING",
+    active: true
+  };
+
+  beforeEach(() => {
+    resetPrismaMock();
+    scriptServiceMock.listScriptBlocks.mockReset();
+    scriptServiceMock.getScriptBlock.mockReset();
+    scriptServiceMock.upsertScriptBlock.mockReset();
+    scriptServiceMock.renderScriptBlock.mockReset();
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("lists script blocks forwarding the parsed filters", async () => {
+    const app = await makeApp();
+    scriptServiceMock.listScriptBlocks.mockResolvedValue([baseBlock]);
+
+    const response = await app.inject({ method: "GET", url: "/scripts?stage=2&etapa=APERTURA&key=t2.opener&active=true" });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual([baseBlock]);
+    expect(scriptServiceMock.listScriptBlocks).toHaveBeenCalledWith({ stage: 2, key: "t2.opener", active: true });
+
+    scriptServiceMock.listScriptBlocks.mockResolvedValue([baseBlock, { ...baseBlock, id: "otro", etapa: "CIERRE" }]);
+    const filtered = await app.inject({ method: "GET", url: "/scripts?etapa=CIERRE" });
+    expect(filtered.json()).toHaveLength(1);
+    expect(filtered.json()[0].etapa).toBe("CIERRE");
+    await app.close();
+  });
+
+  it("rejects invalid script keys with 400 and upserts canonical stage/global keys", async () => {
+    const app = await makeApp();
+    scriptServiceMock.upsertScriptBlock.mockImplementation((input) => Promise.resolve({ ...baseBlock, ...input }));
+
+    for (const key of ["t9.opener", "t2.saludo_inventado", "opener", "g.inexistente"]) {
+      const bad = await app.inject({ method: "POST", url: "/scripts", payload: { key, etapa: "APERTURA", variant: 1, text: "Hola" } });
+      expect(bad.statusCode).toBe(400);
+    }
+    expect(scriptServiceMock.upsertScriptBlock).not.toHaveBeenCalled();
+
+    const staged = await app.inject({
+      method: "POST",
+      url: "/scripts",
+      payload: { key: "t3.refinanciamiento", etapa: "NEGOCIACION", variant: 2, text: "Podemos ver un refinanciamiento, [Nombre]." }
+    });
+    expect(staged.statusCode).toBe(200);
+    expect(scriptServiceMock.upsertScriptBlock).toHaveBeenCalledWith({
+      key: "t3.refinanciamiento",
+      stage: 3,
+      etapa: "NEGOCIACION",
+      variant: 2,
+      text: "Podemos ver un refinanciamiento, [Nombre].",
+      active: true
+    });
+
+    const globalBlock = await app.inject({
+      method: "POST",
+      url: "/scripts",
+      payload: { key: "g.sigues_ahi", etapa: "GLOBAL", text: "Sigues ahi?", active: false }
+    });
+    expect(globalBlock.statusCode).toBe(200);
+    expect(scriptServiceMock.upsertScriptBlock).toHaveBeenLastCalledWith(expect.objectContaining({ key: "g.sigues_ahi", stage: null, variant: 1, active: false }));
+    await app.close();
+  });
+
+  it("patches text/active reusing the service upsert", async () => {
+    const app = await makeApp();
+    scriptServiceMock.getScriptBlock.mockResolvedValue(baseBlock);
+    scriptServiceMock.upsertScriptBlock.mockImplementation((input) => Promise.resolve({ ...baseBlock, ...input }));
+
+    const response = await app.inject({ method: "PATCH", url: `/scripts/${blockId}`, payload: { active: false } });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual(expect.objectContaining({ id: blockId, active: false }));
+    expect(scriptServiceMock.upsertScriptBlock).toHaveBeenCalledWith({
+      key: baseBlock.key,
+      stage: baseBlock.stage,
+      etapa: baseBlock.etapa,
+      variant: baseBlock.variant,
+      text: baseBlock.text,
+      active: false
+    });
+
+    scriptServiceMock.getScriptBlock.mockResolvedValueOnce(null);
+    const missing = await app.inject({ method: "PATCH", url: `/scripts/${blockId}`, payload: { text: "Nuevo texto" } });
+    expect(missing.statusCode).toBe(404);
+    await app.close();
+  });
+
+  it("re-renders a block returning its audio status", async () => {
+    const app = await makeApp();
+    scriptServiceMock.getScriptBlock.mockResolvedValue(baseBlock);
+    scriptServiceMock.renderScriptBlock.mockResolvedValue({ ...baseBlock, audioStatus: "RENDERED", audioPath: "/tmp/audio.pcm" });
+
+    const response = await app.inject({ method: "POST", url: `/scripts/${blockId}/render` });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual(expect.objectContaining({ id: blockId, audioStatus: "RENDERED" }));
+    expect(scriptServiceMock.renderScriptBlock).toHaveBeenCalledWith(blockId);
+    await app.close();
+  });
+
+  it("serves rendered audio as WAV, wrapping raw PCM with an 8k mono header", async () => {
+    const { mkdtemp, writeFile } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = await mkdtemp(join(tmpdir(), "diana-scripts-"));
+    const pcm = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    const audioPath = join(dir, "t2-opener-v1.pcm");
+    await writeFile(audioPath, pcm);
+
+    const app = await makeApp();
+    scriptServiceMock.getScriptBlock.mockResolvedValue({ ...baseBlock, audioPath, audioStatus: "RENDERED" });
+
+    const response = await app.inject({ method: "GET", url: `/scripts/${blockId}/audio` });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["content-type"]).toBe("audio/wav");
+    const body = response.rawPayload;
+    expect(body.subarray(0, 4).toString("ascii")).toBe("RIFF");
+    expect(body.subarray(8, 12).toString("ascii")).toBe("WAVE");
+    expect(body.readUInt16LE(22)).toBe(1); // mono
+    expect(body.readUInt32LE(24)).toBe(8000); // sample rate
+    expect(body.readUInt16LE(34)).toBe(16); // bits per sample
+    expect(body.readUInt32LE(40)).toBe(pcm.length);
+    expect(body.subarray(44)).toEqual(pcm);
+
+    scriptServiceMock.getScriptBlock.mockResolvedValueOnce({ ...baseBlock, audioPath: null, audioStatus: "PENDING" });
+    const notRendered = await app.inject({ method: "GET", url: `/scripts/${blockId}/audio` });
+    expect(notRendered.statusCode).toBe(404);
+    await app.close();
   });
 });

@@ -453,6 +453,36 @@ model Holiday {
   @@map("holidays")
 }
 
+model ScriptBlock {
+  id          String   @id @default(uuid()) @db.Uuid
+  key         String
+  stage       Int?
+  etapa       String
+  variant     Int      @default(1)
+  text        String
+  audioPath   String?  @map("audio_path")
+  audioStatus String   @default("PENDING") @map("audio_status")
+  voiceId     String?  @map("voice_id")
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@unique([key, variant])
+  @@index([key, active])
+  @@map("script_blocks")
+}
+
+model ScriptUsage {
+  id         String   @id @default(uuid()) @db.Uuid
+  customerId String?  @map("customer_id")
+  blockKey   String   @map("block_key")
+  variant    Int
+  usedAt     DateTime @default(now()) @map("used_at")
+
+  @@index([customerId, blockKey, usedAt])
+  @@map("script_usages")
+}
+
 model QualityReview {
   id                   String   @id @default(uuid()) @db.Uuid
   callId               String   @map("call_id") @db.Uuid

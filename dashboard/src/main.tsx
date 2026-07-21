@@ -36,7 +36,7 @@ import { staticDemoEnabled, staticGet, staticPatch, staticPost } from "./demoSto
 const apiBase = import.meta.env.VITE_API_URL ?? "http://localhost:3000";
 const useStaticDemo = staticDemoEnabled();
 
-type View = "dashboard" | "demo" | "voice" | "customers" | "campaigns" | "dialer" | "calls" | "promises" | "escalations" | "quality" | "debug" | "settings";
+type View = "dashboard" | "demo" | "voice" | "customers" | "campaigns" | "dialer" | "calls" | "promises" | "escalations" | "scripts" | "quality" | "debug" | "settings";
 type Row = Record<string, any>;
 type GroupCount<T extends string> = { _count: number } & Record<T, string | number | null>;
 type Summary = {
@@ -146,6 +146,7 @@ const navItems: Array<{ view: View; label: string; icon: typeof Home }> = [
   { view: "calls", label: "Llamadas", icon: Phone },
   { view: "promises", label: "Promesas", icon: Wallet },
   { view: "escalations", label: "Derivaciones", icon: Headphones },
+  { view: "scripts", label: "Guiones", icon: FileText },
   { view: "settings", label: "Configuracion", icon: Settings }
 ];
 
@@ -1056,6 +1057,156 @@ function integrationLabel(status: any, key: "sms" | "whatsapp" | "chatwoot") {
   return `No configurado: ${(item.missing ?? []).join(", ")}`;
 }
 
+type ScriptBlock = {
+  id: string;
+  key: string;
+  stage: number | null;
+  etapa: string;
+  variant: number;
+  text: string;
+  audioPath: string | null;
+  audioStatus: "PENDING" | "RENDERED" | "FAILED";
+  active: boolean;
+};
+
+const scriptTramos: Array<{ id: string; label: string }> = [
+  { id: "1", label: "Tramo 1" },
+  { id: "2", label: "Tramo 2" },
+  { id: "3", label: "Tramo 3" },
+  { id: "4", label: "Tramo 4" },
+  { id: "global", label: "Globales" }
+];
+
+function scriptStatusPill(status: ScriptBlock["audioStatus"]) {
+  if (status === "RENDERED") return <span className="pill stage1">Audio listo</span>;
+  if (status === "FAILED") return <span className="pill stage4">Audio fallido</span>;
+  return <span className="pill stage2">Audio pendiente</span>;
+}
+
+function ScriptsView() {
+  const [blocks, setBlocks] = React.useState<ScriptBlock[]>([]);
+  const [tramo, setTramo] = React.useState("1");
+  const [drafts, setDrafts] = React.useState<Record<string, string>>({});
+  const [audioVersion, setAudioVersion] = React.useState<Record<string, number>>({});
+  const [busyId, setBusyId] = React.useState("");
+  const [loading, setLoading] = React.useState(false);
+  const [message, setMessage] = React.useState("");
+
+  async function loadBlocks() {
+    setLoading(true);
+    const data = await getJson<ScriptBlock[]>("/scripts", []);
+    setBlocks(Array.isArray(data) ? data : []);
+    setLoading(false);
+  }
+
+  React.useEffect(() => { void loadBlocks(); }, []);
+
+  const visible = blocks.filter((block) => (tramo === "global" ? block.stage === null : String(block.stage) === tramo));
+  const byEtapa = new Map<string, ScriptBlock[]>();
+  for (const block of visible) {
+    const group = byEtapa.get(block.etapa) ?? [];
+    group.push(block);
+    byEtapa.set(block.etapa, group);
+  }
+  for (const group of byEtapa.values()) group.sort((a, b) => a.key.localeCompare(b.key) || a.variant - b.variant);
+
+  function bumpAudio(id: string) {
+    setAudioVersion((current) => ({ ...current, [id]: (current[id] ?? 0) + 1 }));
+  }
+
+  async function saveBlock(block: ScriptBlock) {
+    const text = (drafts[block.id] ?? block.text).trim();
+    if (!text) {
+      setMessage("No se puede guardar un guion vacio.");
+      return;
+    }
+    setBusyId(`save-${block.id}`);
+    setMessage("");
+    const saved = await postJson<any>("/scripts", { key: block.key, etapa: block.etapa, variant: block.variant, text, active: block.active }, null);
+    setBusyId("");
+    if (!saved?.id) {
+      setMessage(`No se pudo guardar ${block.key} v${block.variant}.`);
+      return;
+    }
+    setMessage(`Guion ${block.key} v${block.variant} guardado. El audio se esta re-generando con la voz clonada.`);
+    setDrafts((current) => { const next = { ...current }; delete next[block.id]; return next; });
+    bumpAudio(block.id);
+    await loadBlocks();
+  }
+
+  async function renderBlock(block: ScriptBlock) {
+    setBusyId(`render-${block.id}`);
+    setMessage("");
+    const result = await postJson<any>(`/scripts/${block.id}/render`, {}, null);
+    setBusyId("");
+    if (!result || result.error) {
+      setMessage(`No se pudo re-renderizar ${block.key} v${block.variant}.`);
+      return;
+    }
+    setMessage(`Audio de ${block.key} v${block.variant}: ${result.audioStatus === "RENDERED" ? "renderizado" : result.audioStatus === "FAILED" ? "fallo el render" : "en proceso"}.`);
+    bumpAudio(block.id);
+    await loadBlocks();
+  }
+
+  async function toggleActive(block: ScriptBlock) {
+    setBusyId(`toggle-${block.id}`);
+    setMessage("");
+    const updated = await patchJson<any>(`/scripts/${block.id}`, { active: !block.active }, null);
+    setBusyId("");
+    if (!updated?.id) {
+      setMessage(`No se pudo cambiar la variante ${block.key} v${block.variant}.`);
+      return;
+    }
+    setMessage(`Variante ${block.key} v${block.variant} ${updated.active ? "activada" : "desactivada"}.`);
+    await loadBlocks();
+  }
+
+  return <section className="pageGrid">
+    <section className="panel fullPanel">
+      <div className="panelHeader">
+        <div><h2>Guiones de DIANA</h2><p className="muted">{visible.length} bloques en la vista | edita el texto, escucha el audio y activa variantes por tramo</p></div>
+        <button className="ghostButton" type="button" disabled={loading} onClick={() => loadBlocks()}><RefreshCw size={16} /> {loading ? "Cargando" : "Actualizar"}</button>
+      </div>
+      <p className="scriptNotice"><AlertTriangle size={15} /> Los cambios de texto re-generan el audio con la voz clonada; los placeholders [Nombre], [N], [Monto], [MontoTotal], [fecha] se reemplazan por cliente.</p>
+      <div className="viewTabs" role="tablist">
+        {scriptTramos.map((item) => <button key={item.id} className={tramo === item.id ? "active" : ""} onClick={() => setTramo(item.id)} type="button">{item.label} <span>{blocks.filter((block) => (item.id === "global" ? block.stage === null : String(block.stage) === item.id)).length}</span></button>)}
+      </div>
+      {message && <p className={message.startsWith("No se") ? "formMessage bad" : "formMessage ok"}>{message}</p>}
+      {!loading && visible.length === 0 && <p className="emptyState">No hay bloques de guion para este tramo. Se crean al sembrar los guiones o al guardar una variante nueva.</p>}
+      {[...byEtapa.entries()].map(([etapa, group]) => <section className="scriptEtapa" key={etapa}>
+        <h3>{statusLabel(etapa)}</h3>
+        <div className="scriptBlocks">
+          {group.map((block) => {
+            const draft = drafts[block.id] ?? block.text;
+            const dirty = draft !== block.text;
+            return <article className={`scriptCard ${block.active ? "" : "inactive"}`} key={block.id}>
+              <div className="scriptCardHeader">
+                <div><strong>{block.key}</strong><span>Variante {block.variant}</span></div>
+                <div className="scriptCardStatus">
+                  {scriptStatusPill(block.audioStatus)}
+                  <label className="checkLabel" title="La rotacion anti-repeticion solo usa variantes activas">
+                    <input type="checkbox" checked={block.active} disabled={busyId === `toggle-${block.id}`} onChange={() => toggleActive(block)} /> Activa
+                  </label>
+                </div>
+              </div>
+              <textarea value={draft} rows={3} onChange={(event) => setDrafts((current) => ({ ...current, [block.id]: event.target.value }))} />
+              <div className="scriptCardActions">
+                {block.audioStatus === "RENDERED"
+                  ? <audio controls preload="none" src={`${apiBase}/scripts/${block.id}/audio?v=${audioVersion[block.id] ?? 0}`} />
+                  : <span className="muted">{block.audioStatus === "FAILED" ? "El render fallo, vuelve a intentarlo." : "Audio aun no renderizado."}</span>}
+                <div className="rowActions">
+                  <button className="ghostButton" type="button" disabled={busyId === `render-${block.id}`} onClick={() => renderBlock(block)}><RefreshCw size={15} /> {busyId === `render-${block.id}` ? "Renderizando" : "Re-renderizar"}</button>
+                  <button className="primaryButton" type="button" disabled={busyId === `save-${block.id}` || !dirty} onClick={() => saveBlock(block)}><Save size={15} /> {busyId === `save-${block.id}` ? "Guardando" : "Guardar"}</button>
+                </div>
+              </div>
+            </article>;
+          })}
+        </div>
+      </section>)}
+    </section>
+  </section>;
+}
+
 function SettingsView({ holidays, whatsapp, integrations }: { holidays: Row[]; whatsapp: Row[]; integrations: any }) {
   return <section className="pageGrid"><section className="panel fullPanel"><div className="panelHeader"><div><h2>Configuracion</h2><p className="muted">Reglas operativas, feriados, canales y plantillas</p></div></div><div className="settingsGrid"><div><strong>Horario llamadas</strong><span>08:00 a 21:00</span></div><div><strong>Domingos</strong><span>No llamar</span></div><div><strong>Max intentos dia</strong><span>3 franjas</span></div><div><strong>Chatwoot</strong><span>{integrationLabel(integrations, "chatwoot")}</span></div><div><strong>WhatsApp</strong><span>{integrationLabel(integrations, "whatsapp")}</span></div><div><strong>SMS</strong><span>{integrationLabel(integrations, "sms")}</span></div></div></section><section className="panel fullPanel"><div className="panelHeader"><h2>Feriados</h2></div><DataTable rows={holidays} columns={[{ key: "date", label: "Fecha", render: (r) => dateLabel(r.date) }, { key: "name", label: "Nombre" }, { key: "active", label: "Activo", render: (r) => r.active ? "Si" : "No" }]} /></section><section className="panel fullPanel"><div className="panelHeader"><h2>Mensajes WhatsApp</h2></div><DataTable rows={whatsapp.slice(0, 12)} columns={[{ key: "templateName", label: "Plantilla" }, { key: "customer", label: "Cliente", render: (r) => r.customer?.fullName }, { key: "phoneTo", label: "Telefono" }, { key: "status", label: "Estado" }, { key: "sentAt", label: "Enviado", render: (r) => dateLabel(r.sentAt) }]} /></section></section>;
 }
@@ -1274,6 +1425,7 @@ function App() {
     calls: "Resultados y conversaciones registradas",
     promises: "Acuerdos obtenidos durante las llamadas",
     escalations: "Casos que requieren gestion humana",
+    scripts: "Bloques de guion editables con audio pre-renderizado",
     settings: "Canales e integraciones del sistema"
   };
   function logout() {
@@ -1299,6 +1451,7 @@ function App() {
         {view === "calls" && <CallsView calls={calls} select={setSelected} />}
         {view === "promises" && <PromisesView promises={promises} select={setSelected} refresh={refresh} />}
         {view === "escalations" && <EscalationsView escalations={escalations} select={setSelected} refresh={refresh} />}
+        {view === "scripts" && <ScriptsView />}
         {view === "quality" && <QualityView reviews={reviews} calls={calls} select={setSelected} />}
         {view === "debug" && <DebugView traceId={traceId} setTraceId={setTraceId} trace={trace} loadTrace={loadTrace} logs={logs} outbox={outbox} />}
         {view === "settings" && <SettingsView holidays={holidays} whatsapp={whatsapp} integrations={integrations} />}

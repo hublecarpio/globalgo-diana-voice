@@ -1,0 +1,792 @@
+// Modo "flow" (VOICE_ORCHESTRATION_MODE=flow): la sesion realtime se convierte en
+// un ROUTER. La IA solo escucha y clasifica intents (tool `clasificar`); un
+// FlowEngine deterministico decide que bloque pre-renderizado reproducir por el
+// PacedPlayer. Este modulo concentra toda la logica nueva para minimizar el diff
+// en realtime-session.ts. Con VOICE_ORCHESTRATION_MODE=generative NADA de esto
+// se ejecuta.
+import { env } from "../../config/env.js";
+import { spokenCount, spokenSoles } from "../conversation/spoken-money.js";
+import { getStageStrategy, type StageStrategy } from "../conversation/stage.strategy.js";
+import type { ResolvedScriptAudio } from "../scripts/script.types.js";
+import type {
+  FlowAction,
+  FlowCustomerContext,
+  FlowEngineApi,
+  FlowIntent,
+  FlowResult,
+  FlowStage,
+  IntentName
+} from "./flow.types.js";
+import type { RealtimeToolResult } from "./realtime-tools.js";
+// Modulos de los Agentes E y F (contratos en script.types.ts / flow.types.ts).
+import { FlowEngine } from "./flow-engine.js";
+import { prismaScriptRepository } from "../scripts/script.service.js";
+import { synthesizeSpeech } from "./openai-audio.service.js";
+
+export const CLASSIFIER_TOOL_NAME = "clasificar";
+const MAX_ACTION_DEPTH = 4;
+const SILENCE_POLL_MS = 500;
+const SILENCE_AFTER_MS = 5_000;
+
+export function isFlowMode(): boolean {
+  return env.VOICE_ORCHESTRATION_MODE === "flow";
+}
+
+// ---------------------------------------------------------------------------
+// Intents (espejo 1:1 de IntentName en flow.types.ts, verificado en compilacion)
+// ---------------------------------------------------------------------------
+
+export const INTENT_NAMES = [
+  "TITULAR_SI",
+  "TITULAR_NO",
+  "ALO_REPITE",
+  "QUIEN_ERES",
+  "FECHA_NACIMIENTO",
+  "SABE_PAGAR_SI",
+  "SABE_PAGAR_NO",
+  "PAGA_AHORA",
+  "PAGO_CONFIRMADO",
+  "YA_PAGO",
+  "PROMESA",
+  "NO_PUEDE",
+  "FRECUENCIA_OTRA",
+  "ROBOT",
+  "NO_LLAMAR",
+  "HUMANO",
+  "HOSTIL",
+  "ENFERMO_SIN_TRABAJO",
+  "OCUPADO_LUEGO",
+  "ACEPTA",
+  "RECHAZA",
+  "PREGUNTA_LIBRE",
+  "BUZON",
+  "INAUDIBLE"
+] as const satisfies readonly IntentName[];
+
+// Si a IntentName se le agrega un intent y falta aqui, este tipo deja de ser never
+// y la asignacion de abajo rompe la compilacion.
+type MissingIntent = Exclude<IntentName, (typeof INTENT_NAMES)[number]>;
+const _assertAllIntentsListed: MissingIntent extends never ? true : never = true;
+void _assertAllIntentsListed;
+
+export function normalizeIntentName(raw: unknown): IntentName {
+  const name = String(raw ?? "").trim().toUpperCase();
+  return (INTENT_NAMES as readonly string[]).includes(name) ? (name as IntentName) : "INAUDIBLE";
+}
+
+// ---------------------------------------------------------------------------
+// Contexto del cliente y vars de plantillas (Tarea 2)
+// ---------------------------------------------------------------------------
+
+/** Misma logica que spokenNameOf en realtime-tools.ts (privada alla; duplicado minimo). */
+export function spokenNameOf(fullName: string): string {
+  const parts = fullName.trim().split(/\s+/).filter(Boolean);
+  const firstName = parts[0] || fullName;
+  const lastName = parts.length > 1 ? parts[parts.length - 1] : "";
+  if (/^iam$/i.test(firstName)) return lastName ? `señor ${lastName}` : "Yam";
+  return firstName;
+}
+
+/** Misma regla de tramo efectivo que stage.strategy.ts: cuotas 1 / 2-4 / 5-7 / 8+. */
+export function effectiveStageOf(customer: { currentOverdueInstallments?: unknown; delinquencyStage?: unknown }): 1 | 2 | 3 | 4 {
+  const overdue = Number(customer.currentOverdueInstallments);
+  if (Number.isFinite(overdue)) {
+    if (overdue <= 1) return 1;
+    if (overdue <= 4) return 2;
+    if (overdue <= 7) return 3;
+    return 4;
+  }
+  const stage = Number(customer.delinquencyStage);
+  return stage === 1 || stage === 2 || stage === 3 || stage === 4 ? (stage as 1 | 2 | 3 | 4) : 2;
+}
+
+/** Mapea la sesion cargada por loadRealtimeSession al contrato FlowCustomerContext. */
+export function buildFlowCustomerContext(session: any): FlowCustomerContext {
+  const customer = session?.customer;
+  if (!customer) {
+    return {
+      customerId: null,
+      firstName: "",
+      stage: 1,
+      birthDate: null,
+      weeklyInstallmentAmount: 0,
+      totalOverdueAmount: 0,
+      currentOverdueInstallments: 0,
+      brokenPromisesCount: 0,
+      trustVoteUsed: false
+    };
+  }
+  const rawBirth = customer.birthDate;
+  const birthDate = !rawBirth
+    ? null
+    : typeof rawBirth === "string"
+      ? rawBirth.slice(0, 10)
+      : new Date(rawBirth).toISOString().slice(0, 10);
+  return {
+    customerId: customer.id ?? null,
+    firstName: spokenNameOf(String(customer.fullName ?? "")),
+    stage: effectiveStageOf(customer),
+    birthDate,
+    weeklyInstallmentAmount: Number(customer.weeklyInstallmentAmount) || 0,
+    totalOverdueAmount: Number(customer.totalOverdueAmount) || 0,
+    currentOverdueInstallments: Number(customer.currentOverdueInstallments) || 0,
+    brokenPromisesCount: Number(customer.brokenPromisesCount) || 0,
+    trustVoteUsed: Boolean(customer.trustVoteUsed)
+  };
+}
+
+export type PromiseSlots = { fecha?: string; monto?: number; hora?: string };
+
+/**
+ * Vars habladas para plantillas [Nombre]/[N]/[Monto]/[MontoTotal] (mismas claves
+ * que buildCustomerScriptVars del Agente E) + vars de negociacion ([fecha],
+ * [monto], [hora]) capturadas de los slots de PROMESA / OCUPADO_LUEGO.
+ */
+export function buildFlowVars(ctx: FlowCustomerContext, promise?: PromiseSlots): Record<string, string> {
+  const vars: Record<string, string> = {
+    Nombre: ctx.firstName,
+    N: spokenCount(ctx.currentOverdueInstallments, 1),
+    Monto: spokenSoles(ctx.weeklyInstallmentAmount, 250),
+    MontoTotal: spokenSoles(ctx.totalOverdueAmount, 0)
+  };
+  if (promise?.fecha) vars.fecha = promise.fecha;
+  if (promise?.monto && promise.monto > 0) vars.monto = spokenSoles(promise.monto, 0);
+  if (promise?.hora) vars.hora = promise.hora;
+  return vars;
+}
+
+/** Reemplaza [Var] por su valor + placeholders heredados del guion de stage.strategy. */
+export function applyRouterVars(text: string, vars: Record<string, string>): string {
+  let out = text;
+  for (const [key, value] of Object.entries(vars)) out = out.split(`[${key}]`).join(value);
+  out = out.split("[FECHA_PROMETIDA]").join(vars.fecha ?? "la fecha acordada");
+  out = out.split("[MONTO_PROMETIDO]").join(vars.monto ?? "el monto acordado");
+  out = out.split("[HOY_O_MANANA]").join(vars.fecha ?? "hoy o mañana");
+  out = out.split("[HORA]").join(vars.hora ?? "la hora que coordinamos");
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Textos de contingencia (fallback cuando el repo no tiene audio renderizado)
+// ---------------------------------------------------------------------------
+
+const GLOBAL_FALLBACK_TEXTS: Record<string, string> = {
+  "g.datos_cruzados": "Disculpa la molestia, parece que tengo los datos cruzados. Voy a verificar y te contacto luego.",
+  "g.te_escucho": "Sí, te escucho.",
+  "g.no_entiendo": "Perdón, no te escuché bien, ¿me puedes repetir?",
+  "g.sigues_ahi": "¿Sigues ahí?",
+  "g.corte_llamada": "Parece que se cortó la llamada, te voy a marcar de nuevo en un momento.",
+  "g.robot": "Soy Diana de Global Go; te puedo ayudar con esta gestión, y si prefieres te paso con una persona del equipo. Dime, ¿qué horario te conviene? ¿Mañana en la mañana o en la tarde?",
+  "g.no_llamar": "Entendido [Nombre], respeto tu decisión y queda registrado en nuestro sistema. Pero antes de colgar, quiero ser honesta contigo: esto no detiene la cobranza, solo significa que ya no te vamos a llamar. La deuda sigue activa y va a continuar acumulando mora cada semana. Vamos a continuar con la gestión por otros canales, incluyendo visita del gestor a tu casa. Si en algún momento quieres conversar, escríbenos al WhatsApp de Global Go. Cuídate.",
+  "g.ya_pago": "Entendido [Nombre], te agradezco tu pago. Para poder asignarlo a tu cuenta necesitamos que nos envíes el comprobante al WhatsApp de Global Go que te enviaremos. Una vez recibido, por WhatsApp te confirman la aplicación del pago. Si no recibimos el comprobante, tu cuenta seguirá figurando como vencida.",
+  "g.frecuencia": "Te entiendo y aprecio que me lo digas con honestidad. Pero tu contrato con Global Go es de cuotas semanales, no quincenales ni mensuales, así lo firmaste. Si esperas a fin de mes vas a estar acumulando mora, y eso te perjudica a ti. Por hoy, lo que necesitamos es que pagues lo que tienes vencido.",
+  "g.enfermo": "[Nombre], lamento mucho lo que estás pasando. Quiero que sepas que tenemos formas de ayudarte en estos casos. Voy a coordinar para que mi supervisor te llame y veamos juntos un plan especial. ¿En qué horario te conviene mañana?",
+  "g.ocupado": "Sin problema [Nombre], te entiendo. Antes de colgar, déjame confirmar contigo el mejor horario para volver a llamarte. ¿Te queda mejor mañana en la mañana, en la tarde, o en la noche? Y una cosita rápida, ¿este es tu mejor teléfono para WhatsApp o tienes otro?",
+  "g.buzon": "Hola, soy Diana de Global Go. Te llamamos para ayudarte con una gestión pendiente. Por favor revisa tu WhatsApp o comunícate con nosotros para coordinar. Gracias.",
+  "g.despedida_validada": "Listo, quedamos así entonces. Gracias por tu tiempo, que tengas un buen día.",
+  "g.tercero": "Ah ya, disculpa. Le llamo de Global Go por un tema personal con él. ¿Sabes en qué horario lo puedo ubicar en este número?"
+};
+
+const STAGE_KEY_TO_STRATEGY_FIELD: Record<string, keyof StageStrategy> = {
+  opener: "opener",
+  identidad: "identityPrompt",
+  situacion: "situationScript",
+  pregunta_pago: "paymentQuestion",
+  pago_vivo: "livePaymentScript",
+  empatia: "followUpScript",
+  comprobante: "secondaryFollowUpScript",
+  gestor: "refusalScript",
+  voto: "trustVoteScript",
+  educacion: "educationScript",
+  refinanciamiento: "followUpScript",
+  historial: "secondaryFollowUpScript",
+  agenda_jefe: "followUpScript",
+  cierre: "closeScript"
+};
+
+// Cuotas representativas por tramo, solo para textos de contingencia cuando el
+// tramo pedido no coincide con el efectivo del cliente.
+const REPRESENTATIVE_OVERDUE: Record<1 | 2 | 3 | 4, number> = { 1: 1, 2: 3, 3: 6, 4: 9 };
+
+/**
+ * Texto de contingencia de un bloque cuando el repositorio no tiene audio
+ * renderizado: globales con texto canonico, bloques de tramo desde
+ * stage.strategy (misma fuente que uso el Agente E para sembrar los guiones).
+ */
+export function fallbackTextForKey(key: string, session: any, vars: Record<string, string>): string | null {
+  const global = GLOBAL_FALLBACK_TEXTS[key];
+  if (global) return applyRouterVars(global, vars);
+
+  const match = /^t([1-4])\.([a-z_]+)$/.exec(key);
+  const customer = session?.customer;
+  if (!match || !customer) return null;
+  const wanted = Number(match[1]) as 1 | 2 | 3 | 4;
+  const field = STAGE_KEY_TO_STRATEGY_FIELD[match[2]];
+  if (!field) return null;
+  const effective = effectiveStageOf(customer);
+  const strategy = getStageStrategy({
+    fullName: String(customer.fullName ?? ""),
+    delinquencyStage: wanted,
+    currentOverdueInstallments: effective === wanted ? customer.currentOverdueInstallments : REPRESENTATIVE_OVERDUE[wanted],
+    weeklyInstallmentAmount: customer.weeklyInstallmentAmount,
+    totalOverdueAmount: customer.totalOverdueAmount
+  });
+  const text = strategy[field];
+  return typeof text === "string" && text.trim() ? applyRouterVars(text, vars) : null;
+}
+
+// ---------------------------------------------------------------------------
+// Prompt del clasificador + tool `clasificar` + session.update de flow
+// ---------------------------------------------------------------------------
+
+export function buildRouterInstructions(session: any): string {
+  const ctx = buildFlowCustomerContext(session);
+  const nombre = ctx.firstName || "el cliente";
+  return [
+    "# Eres el oído de DIANA (Global Go)",
+    `Escuchas una llamada telefónica de cobranza en Perú. DIANA (asesora, cuya voz sale de audios ya grabados que TÚ NO generas) habla con ${nombre}. Tu ÚNICO trabajo es clasificar lo que dice el cliente.`,
+    "",
+    "## Reglas absolutas",
+    `- Tras CADA turno del cliente llama SIEMPRE la herramienta ${CLASSIFIER_TOOL_NAME}(intent, slots). Exactamente UNA llamada por turno. Es tu única salida permitida.`,
+    "- NO respondes al cliente. NO generes saludos, texto conversacional ni audio. Nadie lee tu texto: solo importa la llamada a la herramienta.",
+    "- Ignora música, televisión, voces lejanas, eco y ruido. Si solo hay ruido o palabras sueltas ininteligibles, clasifica INAUDIBLE.",
+    "",
+    "## Estado del flujo",
+    "- Estado inicial: GANCHO; identidad NO validada.",
+    `- Después de cada clasificación, la salida de la herramienta te devuelve el estado actualizado: {"estado": "...", "identidadValidada": true|false}. Úsalo para interpretar respuestas cortas: un "sí"/"ya"/"claro" responde a la ÚLTIMA pregunta de DIANA.`,
+    "",
+    "## Intents (usa EXACTAMENTE estos nombres)",
+    "- TITULAR_SI: confirma ser el titular. Ej: 'sí, soy yo', 'él habla', 'dime', 'con él'.",
+    "- TITULAR_NO: niega ser el titular o contesta un tercero. Ej: 'no, él no está', 'soy su esposa', 'número equivocado'.",
+    "- ALO_REPITE: 'aló', 'aló aló', 'hola?', 'no te escucho', '¿me escuchas?', 'repite por favor', 'se entrecorta'.",
+    "- QUIEN_ERES: '¿quién habla?', '¿quién eres?', '¿de dónde llamas?', '¿de qué empresa me llamas?'.",
+    "- FECHA_NACIMIENTO: dice una fecha de nacimiento. slots: { \"fecha\": la fecha TAL CUAL la dijo, ej 'doce de mayo del noventa y dos' }.",
+    "- SABE_PAGAR_SI: sí sabe cómo o dónde pagar su cuota. Ej: 'sí, ya sé, por Yape nomás'.",
+    "- SABE_PAGAR_NO: no sabe cómo, dónde o cuánto pagar. Ej: 'no sé dónde se paga eso'.",
+    "- PAGA_AHORA: va a pagar en este momento, durante la llamada. Ej: 'ya, ahorita lo hago', 'espérame que abro mi app'.",
+    "- PAGO_CONFIRMADO: dice que ACABA de completar el pago en línea, durante la llamada. Ej: 'listo, ya te yapeé', 'ya salió el pago'.",
+    "- YA_PAGO: afirma haber pagado ANTES de la llamada. Ej: 'pero si yo ya pagué la semana pasada'.",
+    "- PROMESA: se compromete a pagar en una fecha. Ej: 'ya pe, el viernes te pago', 'el lunes que me pagan, deposito'. slots: { \"fecha\": tal cual la dijo, ej 'el viernes', \"monto\": número solo si dijo cuánto }.",
+    "- NO_PUEDE: dice que no puede pagar. Ej: 'no tengo plata', 'estoy sin chamba, no me alcanza'. slots: { \"motivo\": resumen corto, \"perfil\": COOPERATIVO|YA_PAGO|NEGOCIADOR|EVASIVO|HOSTIL }.",
+    "- FRECUENCIA_OTRA: quiere pagar quincenal o mensual en vez de semanal. Ej: 'yo pago fin de mes', 'junto dos semanas y pago'.",
+    "- ROBOT: pregunta si es un robot, grabación o IA. Ej: '¿eres un robot?', '¿es una grabadora?'.",
+    "- NO_LLAMAR: pide que no lo llamen más. Ej: 'no me llames más', 'bórrame de su lista'.",
+    "- HUMANO: pide hablar con una persona, asesor o supervisor. Ej: 'pásame con alguien de carne y hueso'.",
+    "- HOSTIL: insultos o agresividad sostenida contra DIANA. Ej: 'ya déjame de fregar', groserías repetidas.",
+    "- ENFERMO_SIN_TRABAJO: menciona enfermedad, accidente o que se quedó sin trabajo. Ej: 'estoy internado', 'me botaron del trabajo'.",
+    "- OCUPADO_LUEGO: está ocupado y pide que lo llamen después. Ej: 'estoy manejando, llámame más tarde'. slots: { \"horario\": si lo dijo, \"telefonoWhatsapp\": si dio otro número }.",
+    "- ACEPTA: confirmación genérica a la última pregunta de DIANA. Ej: 'ya', 'está bien', 'de acuerdo', 'dale'.",
+    "- RECHAZA: negativa genérica a la última pregunta. Ej: 'no', 'así no', 'no quiero'.",
+    "- PREGUNTA_LIBRE: pregunta fuera del guion (ver sección siguiente). slots: { \"texto\", \"respuestaSugerida\" }.",
+    "- BUZON: contestó un buzón de voz o contestadora automática ('deje su mensaje después del tono').",
+    "- INAUDIBLE: no se entendió, o solo hubo ruido.",
+    "",
+    "## PREGUNTA_LIBRE: llena SIEMPRE respuestaSugerida",
+    "slots: { \"texto\": la pregunta del cliente tal cual, \"respuestaSugerida\": UNA sola frase corta (máximo 20 palabras) que DIANA diría, en español peruano de tú, cálida, tranquila y profesional }.",
+    "- Si identidadValidada es false: la respuestaSugerida NO puede revelar deuda, cuotas, montos, mora, vehículo ni el motivo financiero de la llamada; responde neutro y retoma la validación de identidad.",
+    "- Nunca sugieras descuentos, condonaciones ni cambiar la frecuencia semanal; nunca confirmes un pago sin comprobante.",
+    "- Nunca digas que DIANA es un robot, IA o asistente de voz.",
+    "",
+    "## Desempates",
+    "- 'Sí' cuando DIANA acaba de preguntar por el titular = TITULAR_SI; 'sí' a cualquier otra pregunta = ACEPTA.",
+    "- Una fecha en estado VALIDACION = FECHA_NACIMIENTO; una fecha futura para pagar = PROMESA.",
+    "- 'Ya pagué' sin comprobante confirmado = YA_PAGO (nunca PAGO_CONFIRMADO).",
+    "- Queja puntual con disposición a pagar = NO_PUEDE con su perfil; agresión sostenida = HOSTIL.",
+    "- Si mezcla varias cosas, clasifica la MÁS accionable para la cobranza (promesa > pago > objeción > muletilla)."
+  ].join("\n");
+}
+
+export function routerToolDefinitions() {
+  return [
+    {
+      type: "function",
+      name: CLASSIFIER_TOOL_NAME,
+      description:
+        "Clasifica el último turno del cliente en un intent del flujo de cobranza. Llámala SIEMPRE, exactamente una vez por turno del cliente.",
+      parameters: {
+        type: "object",
+        properties: {
+          intent: { type: "string", enum: [...INTENT_NAMES] },
+          slots: {
+            type: "object",
+            description:
+              "Datos extraídos del turno según el intent: fecha, monto, motivo, perfil, horario, telefonoWhatsapp, texto, respuestaSugerida.",
+            additionalProperties: true
+          }
+        },
+        required: ["intent"]
+      }
+    }
+  ];
+}
+
+/**
+ * session.update para el modo flow: MISMO audio.input que el modo generative
+ * (formato, noise_reduction, transcripción, turn_detection), pero salida solo
+ * texto y una única tool `clasificar`.
+ *
+ * tool_choice: la API realtime no garantiza "required" (documentado para la API
+ * de responses; en realtime hay reportes de rechazo). Se usa "auto" + prompt
+ * imperativo; una respuesta sin clasificación se cuenta en métricas y el timer
+ * de silencio recupera el flujo (g.sigues_ahi / reintento).
+ */
+export function buildFlowSessionConfig(session: any, audioInput: unknown) {
+  return {
+    type: "realtime",
+    output_modalities: ["text"],
+    reasoning: { effort: env.OPENAI_REALTIME_REASONING_EFFORT },
+    instructions: buildRouterInstructions(session),
+    audio: { input: audioInput },
+    tools: routerToolDefinitions(),
+    tool_choice: "auto"
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Ejecucion de FlowAction[] (nucleo puro y testeable)
+// ---------------------------------------------------------------------------
+
+export type RouterLog = {
+  info: (obj?: unknown, msg?: string) => void;
+  warn: (obj?: unknown, msg?: string) => void;
+  error: (obj?: unknown, msg?: string) => void;
+};
+
+export type FlowMetrics = {
+  intents: number;
+  blocksPlayed: number;
+  fallbackSynth: number;
+  unclassified: number;
+  bargeIns: number;
+  toolCalls: number;
+};
+
+export function createFlowMetrics(): FlowMetrics {
+  return { intents: 0, blocksPlayed: 0, fallbackSynth: 0, unclassified: 0, bargeIns: 0, toolCalls: 0 };
+}
+
+/** Como ScriptRepository pero con `vars` (el repo del Agente E las acepta). */
+export type RouterScriptRepo = {
+  getActiveBlock(
+    key: string,
+    opts?: { customerId?: string | null; vars?: Record<string, string> }
+  ): Promise<ResolvedScriptAudio | null>;
+  markUsed(customerId: string | null | undefined, key: string, variant: number): Promise<void>;
+};
+
+export type FlowActionDeps = {
+  customerId: string | null;
+  vars: Record<string, string>;
+  getActiveBlock: RouterScriptRepo["getActiveBlock"];
+  markUsed: RouterScriptRepo["markUsed"];
+  /** Texto de contingencia del bloque `key` (null si no hay). */
+  fallbackText: (key: string) => string | null;
+  /** TTS Cartesia (voz clonada) → PCM16 LE mono 8k, o null si fallo. */
+  synthesize: (text: string) => Promise<Buffer | null>;
+  enqueuePcm: (pcm: Buffer) => void;
+  runTool: (name: string, args: Record<string, unknown>) => Promise<RealtimeToolResult>;
+  persistDianaText: (text: string) => Promise<void>;
+  persistToolTurn: (name: string) => Promise<void>;
+  /**
+   * Protocolo con el Agente F: el resultado de validate_identity se reinyecta al
+   * engine como intent ACEPTA (valida) / RECHAZA (no valida) y devuelve las
+   * acciones de seguimiento a ejecutar.
+   */
+  onIdentityValidated?: (valid: boolean) => Promise<FlowAction[]>;
+  requestEnd: (action: "hangup" | "transfer") => void;
+  metrics: FlowMetrics;
+  log: RouterLog;
+};
+
+export function parseValidateIdentityOutput(output: string): boolean {
+  try {
+    return JSON.parse(output)?.valid === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Ejecuta las acciones del FlowEngine. Devuelve si se emitio audio hablado. */
+export async function applyFlowActions(
+  actions: FlowAction[],
+  deps: FlowActionDeps,
+  depth = 0
+): Promise<{ spoke: boolean }> {
+  if (depth > MAX_ACTION_DEPTH) {
+    deps.log.warn({ depth }, "flow: profundidad maxima de acciones alcanzada; se detiene la cadena");
+    return { spoke: false };
+  }
+  let spoke = false;
+
+  for (const action of actions) {
+    switch (action.type) {
+      case "play": {
+        let resolved: ResolvedScriptAudio | null = null;
+        try {
+          resolved = await deps.getActiveBlock(action.key, { customerId: deps.customerId, vars: deps.vars });
+        } catch (error) {
+          deps.log.error({ error, key: action.key }, "flow: error resolviendo bloque de guion");
+        }
+        if (resolved) {
+          deps.enqueuePcm(resolved.pcm);
+          deps.metrics.blocksPlayed += 1;
+          spoke = true;
+          await deps.markUsed(deps.customerId, action.key, resolved.block.variant).catch((error) =>
+            deps.log.warn({ error, key: action.key }, "flow: markUsed fallo"));
+          await deps.persistDianaText(resolved.block.text);
+          break;
+        }
+        // FALLBACK: sin audio renderizado → sintetizar el texto del bloque.
+        const text = deps.fallbackText(action.key);
+        if (!text) {
+          deps.log.error({ key: action.key }, "flow: bloque sin audio renderizado y sin texto de contingencia");
+          break;
+        }
+        const pcm = await deps.synthesize(text);
+        if (!pcm) {
+          deps.log.error({ key: action.key }, "flow: fallo la sintesis de contingencia del bloque");
+          break;
+        }
+        deps.enqueuePcm(pcm);
+        deps.metrics.fallbackSynth += 1;
+        spoke = true;
+        await deps.persistDianaText(text);
+        break;
+      }
+      case "speakText": {
+        const pcm = await deps.synthesize(action.text);
+        if (!pcm) {
+          deps.log.error({ textPreview: action.text.slice(0, 80) }, "flow: fallo speakText");
+          break;
+        }
+        deps.enqueuePcm(pcm);
+        deps.metrics.fallbackSynth += 1;
+        spoke = true;
+        await deps.persistDianaText(action.text);
+        break;
+      }
+      case "tool": {
+        deps.metrics.toolCalls += 1;
+        let result: RealtimeToolResult;
+        try {
+          result = await deps.runTool(action.name, action.args);
+        } catch (error) {
+          deps.log.error({ error, tool: action.name }, "flow: fallo tool de negocio");
+          break;
+        }
+        await deps.persistToolTurn(action.name);
+        if (action.name === "validate_identity" && deps.onIdentityValidated) {
+          const valid = parseValidateIdentityOutput(result.output);
+          const followUp = await deps.onIdentityValidated(valid);
+          const followed = await applyFlowActions(followUp, deps, depth + 1);
+          spoke = spoke || followed.spoke;
+        }
+        if (result.endCall) deps.requestEnd(result.endCall);
+        break;
+      }
+      case "hangup":
+        deps.requestEnd("hangup");
+        break;
+      case "transfer":
+        deps.requestEnd("transfer");
+        break;
+      case "none":
+        break;
+      default:
+        deps.log.warn({ action }, "flow: accion desconocida del engine");
+        break;
+    }
+  }
+  return { spoke };
+}
+
+// ---------------------------------------------------------------------------
+// Router de sesion: pega los eventos realtime con el FlowEngine
+// ---------------------------------------------------------------------------
+
+export type FlowRouterHost = {
+  enqueuePcm: (pcm: Buffer) => void;
+  flushPlayback: () => void;
+  /** true si hay audio sonando o encolado en el PacedPlayer. */
+  playbackBusy: () => boolean;
+  /** Envia un evento JSON al WS de OpenAI. */
+  sendEvent: (event: unknown) => void;
+  runTool: (name: string, args: Record<string, unknown>) => Promise<RealtimeToolResult>;
+  persistDianaText: (text: string) => Promise<void>;
+  persistToolTurn: (name: string) => Promise<void>;
+  /** Drena el audio pendiente y termina (reutiliza afterFarewell de la sesion). */
+  requestEnd: (action: "hangup" | "transfer") => void;
+  log: RouterLog;
+};
+
+export type RouterOverrides = {
+  engine?: FlowEngineApi;
+  repo?: RouterScriptRepo;
+  synthesize?: (text: string) => Promise<Buffer | null>;
+};
+
+function defaultSynthesize(log: RouterLog) {
+  return async (text: string): Promise<Buffer | null> => {
+    try {
+      const audio = await synthesizeSpeech({ text, responseFormat: "pcm" });
+      return Buffer.from(audio.audioBase64, "base64");
+    } catch (error) {
+      log.error({ error, textPreview: text.slice(0, 80) }, "flow: fallo sintesis de contingencia (Cartesia)");
+      return null;
+    }
+  };
+}
+
+export class RealtimeFlowRouter {
+  private readonly ctx: FlowCustomerContext;
+  private readonly engine: FlowEngineApi;
+  private readonly repo: RouterScriptRepo;
+  private readonly synthesize: (text: string) => Promise<Buffer | null>;
+  private readonly metrics = createFlowMetrics();
+  private identityValidated = false;
+  private promiseSlots: PromiseSlots = {};
+  private processedCallIds = new Set<string>();
+  private started = false;
+  private disposed = false;
+  private silenceCount: 0 | 1 | 2 = 0;
+  private silenceTimer: NodeJS.Timeout | null = null;
+  private idleSince: number | null = null;
+
+  constructor(
+    private session: any,
+    private host: FlowRouterHost,
+    overrides?: RouterOverrides
+  ) {
+    this.ctx = buildFlowCustomerContext(session);
+    this.engine = overrides?.engine ?? new FlowEngine(this.ctx);
+    this.repo = overrides?.repo ?? (prismaScriptRepository as RouterScriptRepo);
+    this.synthesize = overrides?.synthesize ?? defaultSynthesize(host.log);
+  }
+
+  /** Al adjuntar la llamada: el opener pre-renderizado suena de inmediato. */
+  async onCallStart(): Promise<void> {
+    if (this.started || this.disposed) return;
+    this.started = true;
+    try {
+      await this.dispatch(this.engine.onCallStart());
+    } catch (error) {
+      this.host.log.error({ error }, "flow: fallo onCallStart");
+    }
+    this.armSilenceWatch();
+  }
+
+  /**
+   * Barge-in en flow: si el cliente habla mientras suena un bloque, se descarta
+   * la cola local (sin truncate/cancel: no hay audio del modelo) y el flujo
+   * continua con el proximo intent clasificado.
+   */
+  onSpeechStarted(): void {
+    this.silenceCount = 0;
+    this.idleSince = null;
+    if (this.host.playbackBusy()) {
+      this.metrics.bargeIns += 1;
+      this.host.flushPlayback();
+    }
+  }
+
+  onSpeechStopped(): void {
+    this.idleSince = null;
+  }
+
+  /** response.function_call_arguments.done del router (camino principal). */
+  async onFunctionCall(msg: any): Promise<void> {
+    if (this.disposed) return;
+    const callId = typeof msg?.call_id === "string" && msg.call_id ? msg.call_id : null;
+    if (callId && this.processedCallIds.has(callId)) return;
+    if (callId) this.processedCallIds.add(callId);
+    if (msg?.name !== CLASSIFIER_TOOL_NAME) {
+      this.host.log.warn({ name: msg?.name }, "flow: tool inesperada en modo router");
+      return;
+    }
+    let args: any = {};
+    try {
+      args = JSON.parse(msg.arguments || "{}");
+    } catch {
+      args = {};
+    }
+    await this.handleClassification(args, callId);
+  }
+
+  /** response.done: red de seguridad (extrae clasificar si no llego el evento granular) + metricas. */
+  async onResponseDone(msg: any): Promise<void> {
+    if (this.disposed) return;
+    const output = Array.isArray(msg?.response?.output) ? msg.response.output : [];
+    let sawClassification = false;
+    for (const item of output) {
+      if (item?.type !== "function_call") continue;
+      if (item.name !== CLASSIFIER_TOOL_NAME) {
+        sawClassification = true; // ya advertida en onFunctionCall
+        continue;
+      }
+      sawClassification = true;
+      const callId = typeof item.call_id === "string" && item.call_id ? item.call_id : null;
+      if (callId && this.processedCallIds.has(callId)) continue;
+      if (callId) this.processedCallIds.add(callId);
+      let args: any = {};
+      try {
+        args = JSON.parse(item.arguments || "{}");
+      } catch {
+        args = {};
+      }
+      await this.handleClassification(args, callId);
+    }
+    if (!sawClassification && this.started && output.length > 0) {
+      this.metrics.unclassified += 1;
+      this.host.log.warn("flow: respuesta del router sin llamada a clasificar");
+    }
+    this.armSilenceWatch();
+  }
+
+  summary() {
+    return {
+      finalState: this.engine.state,
+      intents: this.metrics.intents,
+      blocksPlayed: this.metrics.blocksPlayed,
+      fallbackSynth: this.metrics.fallbackSynth,
+      unclassified: this.metrics.unclassified,
+      bargeIns: this.metrics.bargeIns,
+      toolCalls: this.metrics.toolCalls,
+      identidadValidada: this.identityValidated
+    };
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.silenceTimer) {
+      clearInterval(this.silenceTimer);
+      this.silenceTimer = null;
+    }
+  }
+
+  private async handleClassification(args: any, callId: string | null): Promise<void> {
+    const name = normalizeIntentName(args?.intent);
+    const slots: Record<string, unknown> =
+      args?.slots && typeof args.slots === "object" && !Array.isArray(args.slots) ? args.slots : {};
+    if (String(args?.intent ?? "") !== name) {
+      this.host.log.warn({ raw: args?.intent }, "flow: intent no reconocido; se trata como INAUDIBLE");
+    }
+    this.metrics.intents += 1;
+    this.silenceCount = 0;
+    this.idleSince = null;
+
+    if (name === "PROMESA") {
+      if (slots.fecha) this.promiseSlots.fecha = String(slots.fecha);
+      const monto = Number(slots.monto);
+      if (Number.isFinite(monto) && monto > 0) this.promiseSlots.monto = monto;
+    }
+    if (name === "OCUPADO_LUEGO" && slots.horario) this.promiseSlots.hora = String(slots.horario);
+
+    const intent: FlowIntent = { name, slots };
+    let result: FlowResult;
+    try {
+      result = this.engine.onIntent(intent);
+    } catch (error) {
+      this.host.log.error({ error, intent: name }, "flow: fallo engine.onIntent");
+      this.ackClassification(callId, this.engine.state);
+      return;
+    }
+    this.host.log.info({ intent: name, state: result.state, actions: result.actions.map((a) => a.type) }, "flow: intent clasificado");
+    // Estado del flujo de vuelta al router como salida de la tool: es el canal
+    // mas barato (sin items system periodicos ni response.create extra).
+    this.ackClassification(callId, result.state);
+    const { spoke } = await this.dispatch(result);
+
+    // PREGUNTA_LIBRE: si el engine no hablo nada, DIANA responde con la frase
+    // sugerida por el clasificador (sintetizada con la voz clonada).
+    if (name === "PREGUNTA_LIBRE" && !spoke) {
+      const suggested = typeof slots.respuestaSugerida === "string" ? slots.respuestaSugerida.trim() : "";
+      if (suggested) await this.dispatch({ actions: [{ type: "speakText", text: suggested }], state: result.state });
+    }
+    this.armSilenceWatch();
+  }
+
+  private ackClassification(callId: string | null, state: FlowStage): void {
+    if (!callId) return;
+    this.host.sendEvent({
+      type: "conversation.item.create",
+      item: {
+        type: "function_call_output",
+        call_id: callId,
+        output: JSON.stringify({ ok: true, estado: state, identidadValidada: this.identityValidated })
+      }
+    });
+    // Sin response.create: el router no debe hablar; la proxima respuesta la
+    // crea el VAD con el siguiente turno del cliente.
+  }
+
+  private async dispatch(result: FlowResult): Promise<{ spoke: boolean }> {
+    const vars = buildFlowVars(this.ctx, this.promiseSlots);
+    const deps: FlowActionDeps = {
+      customerId: this.ctx.customerId,
+      vars,
+      getActiveBlock: (key, opts) => this.repo.getActiveBlock(key, opts),
+      markUsed: (customerId, key, variant) => this.repo.markUsed(customerId, key, variant),
+      fallbackText: (key) => fallbackTextForKey(key, this.session, vars),
+      synthesize: this.synthesize,
+      enqueuePcm: (pcm) => this.host.enqueuePcm(pcm),
+      runTool: (name, args) => this.host.runTool(name, args),
+      persistDianaText: (text) => this.host.persistDianaText(text),
+      persistToolTurn: (name) => this.host.persistToolTurn(name),
+      onIdentityValidated: async (valid) => {
+        this.identityValidated = valid;
+        const follow = this.engine.onIntent({
+          name: valid ? "ACEPTA" : "RECHAZA",
+          slots: { origen: "validate_identity", valido: valid }
+        });
+        return follow.actions;
+      },
+      requestEnd: (action) => this.host.requestEnd(action),
+      metrics: this.metrics,
+      log: this.host.log
+    };
+    return applyFlowActions(result.actions, deps);
+  }
+
+  /**
+   * Silencios: si tras terminar de reproducir no llega speech_started ni intent
+   * por 5s → engine.onSilence(1); otros 5s → onSilence(2). El contador se
+   * reinicia cuando el cliente habla.
+   */
+  private armSilenceWatch(): void {
+    if (this.disposed || this.silenceTimer) return;
+    this.silenceTimer = setInterval(() => this.checkSilence(), SILENCE_POLL_MS);
+    this.silenceTimer.unref?.();
+  }
+
+  private checkSilence(): void {
+    if (this.disposed || this.silenceCount >= 2) return;
+    if (this.host.playbackBusy()) {
+      this.idleSince = null;
+      return;
+    }
+    const now = Date.now();
+    if (this.idleSince === null) {
+      this.idleSince = now;
+      return;
+    }
+    if (now - this.idleSince < SILENCE_AFTER_MS) return;
+    this.silenceCount = (this.silenceCount + 1) as 1 | 2;
+    const occurrence = this.silenceCount as 1 | 2;
+    this.idleSince = null;
+    try {
+      const result = this.engine.onSilence(occurrence);
+      void this.dispatch(result).catch((error) =>
+        this.host.log.error({ error, occurrence }, "flow: fallo despachando onSilence"));
+    } catch (error) {
+      this.host.log.error({ error, occurrence }, "flow: fallo engine.onSilence");
+    }
+  }
+}
+
+export function createRealtimeFlowRouter(
+  session: any,
+  host: FlowRouterHost,
+  overrides?: RouterOverrides
+): RealtimeFlowRouter {
+  return new RealtimeFlowRouter(session, host, overrides);
+}

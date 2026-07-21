@@ -202,6 +202,13 @@ export async function originateCustomerAsteriskCall(input: {
   if (env.VOICE_PRECONNECT_ENABLED && env.VOICE_REALTIME_ENABLED && env.VOICE_PIPELINE_MODE === "realtime") {
     prepareRealtimeSession(session.id);
   }
+  if (env.VOICE_ORCHESTRATION_MODE === "flow") {
+    // Pre-materializa los bloques de guion del cliente durante el ring
+    // (fire-and-forget; import dinamico para evitar ciclos de modulos).
+    import("../scripts/script.service.js")
+      .then((mod) => mod.prematerializeForCustomer(customer.id))
+      .catch((error) => logger.warn({ error, customerId: customer.id }, "prematerializeForCustomer fallo"));
+  }
 
   let originate;
   try {

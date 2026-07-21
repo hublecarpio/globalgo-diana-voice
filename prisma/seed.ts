@@ -22,6 +22,7 @@ function dateOnly(date: Date) {
 }
 
 async function resetDemoData() {
+  await prisma.scriptUsage.deleteMany();
   await prisma.voiceTurn.deleteMany();
   await prisma.voiceSession.deleteMany();
   await prisma.qualityReview.deleteMany();
@@ -45,8 +46,97 @@ async function resetDemoData() {
   await prisma.user.deleteMany();
 }
 
+// Bloques de guion pre-renderizables (Fase 2 flow mode). Variant 1 de cada clave.
+// Fuente de verdad: docs-brief-funcional.md secciones 6, 8 y 11.5 + frases validadas.
+// Los placeholders se guardan estilo brief: [Nombre], [N], [Monto], [MontoTotal], [fecha], [hora].
+// Adaptaciones para audio hablado (mismo criterio que stage.strategy.ts):
+// - "S/ [Monto]" -> "[Monto]" (la var llega ya en palabras: "doscientos treinta soles").
+// - "al número [XXXXX]" -> "al WhatsApp de Global Go que te enviaremos".
+// - "son 2 minutos" -> "son dos minutos" (numeros siempre en palabras).
+// El seed NO renderiza audio: deja audioStatus PENDING (el render lo dispara el service).
+const scriptProofChannel = "WhatsApp de Global Go que te enviaremos";
+const scriptPaymentQuestion = `¿Sabes cómo realizar el pago de tu cuota? Tu cuota semanal es de [Monto]. Puedes pagar en agentes, en la app del banco, por Yape o Plin, o desde el link que te enviaremos. Si pagas por Yape, Plin, transferencia o ventanilla, es obligatorio que nos envíes el comprobante al ${scriptProofChannel} para asignar tu pago.`;
+const scriptLivePayment = "Para que esto quede resuelto hoy mismo, ¿qué tal si haces el pago ahora mientras estamos en la llamada? Te espero en línea, abre tu app o tu Yape, son dos minutos. Yo te confirmo apenas entre, ¿te parece?";
+
+type ScriptBlockSeed = { key: string; stage: number | null; etapa: string; text: string };
+
+const scriptBlockSeeds: ScriptBlockSeed[] = [
+  // ---- Tramo 1 (primera cuota impaga) — brief 6.1
+  { key: "t1.opener", stage: 1, etapa: "GANCHO", text: "Hola [Nombre], te llamo de Global Go. Mira, te marco porque vi algo en tu cuenta que quería revisar contigo personalmente. ¿Tienes un minuto?" },
+  { key: "t1.identidad", stage: 1, etapa: "VALIDACION", text: "Para confirmar que estoy hablando con la persona correcta, ¿me puedes decir tu fecha de nacimiento por favor?" },
+  { key: "t1.situacion", stage: 1, etapa: "SITUACION", text: "Mira [Nombre], notamos que tu primera cuota aún no ha sido cancelada. Queremos asegurarnos de que no hayas tenido ningún inconveniente con el proceso de pago. Cuéntame, ¿qué pasó?" },
+  { key: "t1.pregunta_pago", stage: 1, etapa: "SABES_PAGAR", text: scriptPaymentQuestion },
+  { key: "t1.pago_vivo", stage: 1, etapa: "PAGO_VIVO", text: scriptLivePayment },
+  { key: "t1.educacion", stage: 1, etapa: "ESCUCHA", text: "[Nombre], te lo digo de buena onda: si te pones al día hoy, la mora no sigue creciendo y mantienes tu cronograma limpio. Cada semana que pasa es una cuota más que se te acumula." },
+  { key: "t1.cierre", stage: 1, etapa: "CIERRE", text: "Perfecto [Nombre], te llegará un mensaje al toque con el link y los datos. Cualquier cosa nos escribes por WhatsApp. Que tengas un buen día." },
+
+  // ---- Tramo 2 (2 a 4 cuotas vencidas) — brief 6.2
+  { key: "t2.opener", stage: 2, etapa: "GANCHO", text: "Hola [Nombre], te llamo de Global Go. Necesito hablar contigo de algo importante sobre tu crédito vehicular, esto no puede esperar. ¿Me puedes atender un momento?" },
+  { key: "t2.identidad", stage: 2, etapa: "VALIDACION", text: "Antes de seguir, ¿me confirmas tu fecha de nacimiento por favor?" },
+  { key: "t2.situacion", stage: 2, etapa: "SITUACION", text: "Mira [Nombre], analizando tu cronograma, cuentas con [N] cuotas vencidas. Tienes que cancelar hoy. Te recuerdo que al incumplir con los pagos del crédito se activa la opción de retención del vehículo. ¿Qué ha pasado, por qué no has podido pagar?" },
+  { key: "t2.pregunta_pago", stage: 2, etapa: "SABES_PAGAR", text: scriptPaymentQuestion },
+  { key: "t2.pago_vivo", stage: 2, etapa: "PAGO_VIVO", text: scriptLivePayment },
+  { key: "t2.empatia", stage: 2, etapa: "ESCUCHA", text: "[Nombre], te voy a hablar de corazón. Yo de verdad te quiero ayudar. Y te soy honesta, también es mi trabajo, si no logro coordinar contigo me afecta a mí con mi desempeño. Pero más allá de eso, no quiero que llegue un cobrador a tu casa, eso es incómodo para ti, para tu familia, para tus vecinos. Hagamos algo: ¿puedes hacer el pago ahora mientras hablamos? Yo tengo toda la paciencia para esperarte en línea." },
+  { key: "t2.comprobante", stage: 2, etapa: "ESCUCHA", text: `Importante [Nombre]: si pagas por Yape, Plin, transferencia o ventanilla, es obligatorio que nos envíes el comprobante al ${scriptProofChannel}. Sin el comprobante, tu pago no podrá ser asignado y va a seguir figurando como vencido.` },
+  { key: "t2.gestor", stage: 2, etapa: "ESCUCHA", text: "Si no podemos coordinar el pago por este medio, vamos a tener que enviar a un gestor de cobranza a tu domicilio. Preferimos no llegar a ese punto y resolverlo hoy contigo por teléfono." },
+  { key: "t2.voto", stage: 2, etapa: "ESCUCHA", text: "Mira [Nombre], te voy a ser honesta. En el sistema veo que en otras ocasiones hemos coordinado pagos que no se han concretado. No me hagas quedar mal con mi jefa, te estoy dando un voto de confianza porque no quiero que vayan a visitarte a tu casa. ¿Me prometes que esta vez sí vas a cumplir el [fecha]?" },
+  { key: "t2.cierre", stage: 2, etapa: "CIERRE", text: "Perfecto [Nombre], anoté que vas a pagar [Monto] el [fecha]. Te llegará un WhatsApp con el link y los datos. Te mando recordatorio el día antes y el día mismo." },
+
+  // ---- Tramo 3 (5 a 7 cuotas vencidas) — brief 6.3 (cierre t3 no es texto hablado)
+  { key: "t3.opener", stage: 3, etapa: "GANCHO", text: "Hola [Nombre], te llamo de Global Go. Estamos a punto de tomar una decisión sobre tu vehículo y antes de hacerlo quería darte la oportunidad de hablar conmigo. ¿Tienes un par de minutos?" },
+  { key: "t3.identidad", stage: 3, etapa: "VALIDACION", text: "Antes de continuar, confírmame tu fecha de nacimiento por favor." },
+  { key: "t3.situacion", stage: 3, etapa: "SITUACION", text: "[Nombre], tu crédito vehicular registra [N] cuotas vencidas y ya se activó el procedimiento de retención del vehículo. Te soy honesto: nuestros gestores ya están programados para visitarte en tu casa. Pero antes de eso, te llamo porque queremos darte una oportunidad de arreglar esto sin llegar a ese punto. No queremos perderte como cliente. ¿Me puedes contar qué pasó?" },
+  { key: "t3.pregunta_pago", stage: 3, etapa: "SABES_PAGAR", text: scriptPaymentQuestion },
+  { key: "t3.pago_vivo", stage: 3, etapa: "PAGO_VIVO", text: scriptLivePayment },
+  { key: "t3.refinanciamiento", stage: 3, etapa: "ESCUCHA", text: "Mira [Nombre], te voy a ofrecer algo importante. Podemos refinanciar tu cronograma. Eso significa que pagas las cuotas que puedas ahora SIN mora, hacemos un borrón y cuenta nueva, y reorganizamos lo que falta para que no se te siga acumulando. Lo que más queremos es que estés al día, no perderte como cliente. Para hacer esto, mi jefe necesita conversar contigo. Podemos coordinar que vaya a tu casa, lo recibes ahí, o si prefieres vienes a nuestras oficinas, o por último por teléfono. ¿Cuál te queda mejor? Si me das tu dirección, hoy mismo coordinamos la visita." },
+  { key: "t3.historial", stage: 3, etapa: "ESCUCHA", text: "[Nombre], piénsalo bien: pagar este préstamo te va a ayudar muchísimo con tu historial crediticio. Cuando termines de pagar vas a tener carta de no adeudo y vas a poder sacar otros financiamientos en el futuro, tu casa, otro vehículo, lo que necesites. Si hoy no puedes refinanciar todavía, al menos paguemos lo que puedas ahora sin la mora, esa mora la pasamos al final del cronograma. Lo importante es que te pongas al día y no se siga acumulando. ¿Cuántas cuotas puedes pagar hoy?" },
+
+  // ---- Tramo 4 (8 o mas cuotas vencidas) — brief 6.4 (cierre t4 no es texto hablado)
+  { key: "t4.opener", stage: 4, etapa: "GANCHO", text: "Hola [Nombre], te llamo de Global Go. Mira, tu situación es delicada pero mi jefe me pidió específicamente que te llamara antes de cualquier acción legal porque quiere darte una última oportunidad de arreglar esto juntos. ¿Tienes un momento para conversar?" },
+  { key: "t4.identidad", stage: 4, etapa: "VALIDACION", text: "Para registrar formalmente esta comunicación, ¿me confirmas tu fecha de nacimiento?" },
+  { key: "t4.situacion", stage: 4, etapa: "SITUACION", text: "[Nombre], tu crédito tiene [N] cuotas vencidas y ya está en proceso de resolución de contrato. Esto significa que vamos a tener que tomar tu vehículo. Pero antes de eso, mi jefe quiere conversar contigo personalmente para ver si hay alguna forma de ayudarte. Podemos refinanciar todo, hacer un cronograma nuevo, lo que sea necesario. No queremos perderte como cliente. ¿Cuándo te parece bien que mi jefe te llame o vaya a verte? Lo ideal sería hoy o mañana a más tardar." },
+  { key: "t4.pregunta_pago", stage: 4, etapa: "SABES_PAGAR", text: scriptPaymentQuestion },
+  { key: "t4.pago_vivo", stage: 4, etapa: "PAGO_VIVO", text: scriptLivePayment },
+  { key: "t4.agenda_jefe", stage: 4, etapa: "ESCUCHA", text: "Perfecto [Nombre], voy a coordinar con mi jefe para [fecha] a las [hora]. Dime: ¿prefieres que vaya a tu casa para conversar con calma? ¿O prefieres venir a nuestras oficinas? ¿O quieres que te llame por teléfono? Si me das tu dirección hoy mismo coordinamos. La idea es que mi jefe te explique todas las opciones que tenemos para ayudarte, incluyendo refinanciar tu cronograma. Pagar este préstamo te va a ayudar mucho con tu historial crediticio para futuros financiamientos. ¿Qué te parece mejor?" },
+
+  // ---- Globales — brief 8 y 11.5 + frases validadas
+  { key: "g.datos_cruzados", stage: null, etapa: "GLOBAL", text: "Disculpa la molestia, parece que tengo los datos cruzados. Voy a verificar y te contacto luego." },
+  { key: "g.te_escucho", stage: null, etapa: "GLOBAL", text: "Si, te escucho." },
+  { key: "g.no_entiendo", stage: null, etapa: "GLOBAL", text: "Perdón, no te escuché bien, ¿me puedes repetir?" },
+  { key: "g.sigues_ahi", stage: null, etapa: "GLOBAL", text: "¿Sigues ahí?" },
+  { key: "g.corte_llamada", stage: null, etapa: "GLOBAL", text: "Parece que se cortó la llamada, te voy a marcar de nuevo en un momento." },
+  { key: "g.robot", stage: null, etapa: "GLOBAL", text: "Soy Diana de Global Go; te puedo ayudar con esta gestion, y si prefieres te paso con una persona del equipo. ¿Que horario te conviene? ¿Mañana en la mañana o en la tarde?" },
+  { key: "g.no_llamar", stage: null, etapa: "GLOBAL", text: "Entendido [Nombre], respeto tu decisión y queda registrado en nuestro sistema. Pero antes de colgar, quiero ser honesta contigo: esto no detiene la cobranza, solo significa que ya no te vamos a llamar. La deuda sigue activa y va a continuar acumulando mora cada semana. Vamos a continuar con la gestión de cobranza por otros canales, incluyendo visita del gestor a tu casa. Si en algún momento quieres conversar para encontrar una solución, escríbenos al WhatsApp de Global Go. Cuídate." },
+  { key: "g.ya_pago", stage: null, etapa: "GLOBAL", text: `Entendido [Nombre], te agradezco tu pago. Para poder asignarlo a tu cuenta y actualizar tu estado, necesitamos que nos envíes el comprobante al ${scriptProofChannel}. Una vez recibido, por WhatsApp te van a confirmar el pago y la aplicación del mismo. Si no recibimos el comprobante, tu cuenta seguirá figurando como vencida.` },
+  { key: "g.frecuencia", stage: null, etapa: "GLOBAL", text: "Te entiendo y aprecio que me lo digas con honestidad. Pero tu contrato con Global Go es de cuotas semanales, no quincenales ni mensuales, así lo firmaste. Si esperas a fin de mes vas a estar acumulando mora y eso te perjudica a ti, porque cada semana que no pagas es una cuota más que se te acumula." },
+  { key: "g.enfermo", stage: null, etapa: "GLOBAL", text: "[Nombre], lamento mucho lo que estás pasando. Quiero que sepas que tenemos formas de ayudarte en estos casos. Voy a coordinar para que mi supervisor te llame y veamos juntos un plan especial. ¿En qué horario te conviene mañana?" },
+  { key: "g.ocupado", stage: null, etapa: "GLOBAL", text: "Sin problema [Nombre], te entiendo. Antes de colgar, déjame solo confirmar contigo el mejor horario para volver a llamarte y no molestarte. ¿Te queda mejor mañana en la mañana, en la tarde, o en la noche? Y otra cosita rápida, ¿este es tu mejor teléfono para WhatsApp o tienes otro?" },
+  { key: "g.buzon", stage: null, etapa: "GLOBAL", text: "Hola, te habla Diana de Global Go. Tengo un tema pendiente que revisar contigo. Te vuelvo a llamar en otro momento y también te escribiremos por WhatsApp. Que tengas un buen día." },
+  { key: "g.despedida_validada", stage: null, etapa: "GLOBAL", text: "Listo, quedamos así entonces. Cualquier cosa nos escribes por WhatsApp. Que tengas un buen día." },
+  { key: "g.tercero", stage: null, etapa: "GLOBAL", text: "Gracias, disculpa la molestia. Necesito conversar un tema personal con el titular de la línea. ¿Sabes en qué horario lo puedo ubicar en este número, o tiene otro número donde llamarlo?" }
+];
+
+async function seedScriptBlocks() {
+  for (const block of scriptBlockSeeds) {
+    const where = { key_variant: { key: block.key, variant: 1 } };
+    const existing = await prisma.scriptBlock.findUnique({ where });
+    const textChanged = !existing || existing.text !== block.text;
+    await prisma.scriptBlock.upsert({
+      where,
+      create: { key: block.key, stage: block.stage, etapa: block.etapa, variant: 1, text: block.text, audioStatus: "PENDING", active: true },
+      update: {
+        stage: block.stage,
+        etapa: block.etapa,
+        text: block.text,
+        ...(textChanged ? { audioStatus: "PENDING", audioPath: null } : {})
+      }
+    });
+  }
+}
+
 async function main() {
   await resetDemoData();
+  await seedScriptBlocks();
 
   const adminHash = await bcrypt.hash("admin123", 10);
   const supervisorHash = await bcrypt.hash("supervisor123", 10);

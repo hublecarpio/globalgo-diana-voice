@@ -2176,3 +2176,111 @@ td input[type="checkbox"],
     justify-content: flex-start;
   }
 }
+
+/* --- Guiones (bloques editables con audio pre-renderizado) --- */
+.scriptNotice {
+  align-items: center;
+  background: var(--ambar-bg);
+  border: 1px solid #EBD5A8;
+  border-radius: 8px;
+  color: var(--ambar);
+  display: flex;
+  font-size: 13px;
+  font-weight: 600;
+  gap: 8px;
+  margin: 0 0 16px;
+  padding: 10px 12px;
+}
+
+.scriptEtapa {
+  margin-bottom: 22px;
+}
+
+.scriptEtapa h3 {
+  color: var(--mut);
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  margin: 0 0 10px;
+  text-transform: uppercase;
+}
+
+.scriptBlocks {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+}
+
+.scriptCard {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+}
+
+.scriptCard.inactive {
+  background: var(--line2);
+  opacity: 0.75;
+}
+
+.scriptCardHeader {
+  align-items: flex-start;
+  display: flex;
+  gap: 10px;
+  justify-content: space-between;
+}
+
+.scriptCardHeader strong {
+  display: block;
+  font-size: 14px;
+}
+
+.scriptCardHeader span {
+  color: var(--mut);
+  font-size: 12px;
+}
+
+.scriptCardStatus {
+  align-items: center;
+  display: flex;
+  gap: 10px;
+}
+
+.scriptCardStatus .checkLabel {
+  align-items: center;
+  display: flex;
+  font-size: 13px;
+  gap: 6px;
+}
+
+.scriptCard textarea {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  min-height: 76px;
+  padding: 10px 12px;
+  resize: vertical;
+  width: 100%;
+}
+
+.scriptCardActions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  justify-content: space-between;
+}
+
+.scriptCardActions audio {
+  height: 34px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+@media (max-width: 720px) {
+  .scriptBlocks {
+    grid-template-columns: 1fr;
+  }
+}

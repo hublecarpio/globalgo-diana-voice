@@ -6,6 +6,7 @@ import swagger from "@fastify/swagger";
 import swaggerUi from "@fastify/swagger-ui";
 import bcrypt from "bcryptjs";
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import Fastify from "fastify";
 import { z } from "zod";
 import type { Call } from "@prisma/client";
@@ -21,6 +22,8 @@ import { buildRetellPrompt } from "./modules/conversation/prompt.factory.js";
 import { validateIdentity } from "./modules/customers/customer.rules.js";
 import { queryExternalPortfolio } from "./modules/portfolio/external-portfolio.service.js";
 import { retellAdapter } from "./modules/retell/retell.adapter.js";
+import { GLOBAL_BLOCK_KEYS, STAGE_BLOCK_KEYS } from "./modules/scripts/script-keys.js";
+import { getScriptBlock, listScriptBlocks, renderScriptBlock, upsertScriptBlock } from "./modules/scripts/script.service.js";
 import { listRolePermissions } from "./modules/roles/role-policy.js";
 import { smsAdapter } from "./modules/sms/sms.adapter.js";
 import { checkOpenAiStatus, getVoiceProviderStatus, synthesizeSpeech, transcribeAudioBase64 } from "./modules/voice/openai-audio.service.js";
@@ -52,6 +55,7 @@ export async function buildApp() {
         { name: "roles" },
         { name: "dashboard" },
         { name: "portfolio" },
+        { name: "scripts" },
         { name: "debug" }
       ]
     }
@@ -1271,6 +1275,99 @@ export async function buildApp() {
     ]);
     return { traceId, logs, calls, events, outbox };
   });
+  // --- Grupo de rutas /scripts: guiones editables con audio pre-renderizado (Fase 2 flow mode) ---
+  const validScriptKeys = new Set<string>([
+    ...GLOBAL_BLOCK_KEYS,
+    ...[1, 2, 3, 4].flatMap((stage) => STAGE_BLOCK_KEYS.map((name) => `t${stage}.${name}`))
+  ]);
+
+  function wrapPcmInWav(pcm: Buffer, sampleRate = 8000, channels = 1, bitsPerSample = 16): Buffer {
+    const blockAlign = (channels * bitsPerSample) / 8;
+    const header = Buffer.alloc(44);
+    header.write("RIFF", 0, "ascii");
+    header.writeUInt32LE(36 + pcm.length, 4);
+    header.write("WAVE", 8, "ascii");
+    header.write("fmt ", 12, "ascii");
+    header.writeUInt32LE(16, 16);
+    header.writeUInt16LE(1, 20); // PCM
+    header.writeUInt16LE(channels, 22);
+    header.writeUInt32LE(sampleRate, 24);
+    header.writeUInt32LE(sampleRate * blockAlign, 28);
+    header.writeUInt16LE(blockAlign, 32);
+    header.writeUInt16LE(bitsPerSample, 34);
+    header.write("data", 36, "ascii");
+    header.writeUInt32LE(pcm.length, 40);
+    return Buffer.concat([header, pcm]);
+  }
+
+  app.get("/scripts", async (request) => {
+    const query = z.object({
+      stage: z.coerce.number().int().min(1).max(4).optional(),
+      etapa: z.string().trim().min(1).optional(),
+      key: z.string().trim().min(1).optional(),
+      active: z.enum(["true", "false"]).transform((value) => value === "true").optional()
+    }).parse(request.query ?? {});
+    const blocks = await listScriptBlocks({ stage: query.stage, key: query.key, active: query.active });
+    return query.etapa ? blocks.filter((block) => block.etapa === query.etapa) : blocks;
+  });
+
+  app.post("/scripts", async (request) => {
+    const body = z.object({
+      key: z.string().trim().min(1),
+      etapa: z.string().trim().min(1),
+      variant: z.coerce.number().int().min(1).max(5).default(1),
+      text: z.string().trim().min(1),
+      active: z.boolean().default(true)
+    }).parse(request.body);
+    if (!validScriptKeys.has(body.key)) {
+      throw new HttpError(400, `Clave de guion invalida: ${body.key}. Usa t{1-4}.<bloque> o una clave global g.*`);
+    }
+    const stage = body.key.startsWith("g.") ? null : Number(body.key.charAt(1));
+    return upsertScriptBlock({ key: body.key, stage, etapa: body.etapa, variant: body.variant, text: body.text, active: body.active });
+  });
+
+  app.patch("/scripts/:id", async (request) => {
+    const { id } = z.object({ id: z.string().min(1) }).parse(request.params);
+    const body = z.object({
+      text: z.string().trim().min(1).optional(),
+      active: z.boolean().optional()
+    }).refine((value) => value.text !== undefined || value.active !== undefined, { message: "Debes enviar text o active" }).parse(request.body ?? {});
+    const block = await getScriptBlock(id);
+    if (!block) throw new HttpError(404, "Bloque de guion no encontrado");
+    return upsertScriptBlock({
+      key: block.key,
+      stage: block.stage,
+      etapa: block.etapa,
+      variant: block.variant,
+      text: body.text ?? block.text,
+      active: body.active ?? block.active
+    });
+  });
+
+  app.post("/scripts/:id/render", async (request) => {
+    const { id } = z.object({ id: z.string().min(1) }).parse(request.params);
+    const block = await getScriptBlock(id);
+    if (!block) throw new HttpError(404, "Bloque de guion no encontrado");
+    const rendered = await renderScriptBlock(id);
+    return rendered ?? (await getScriptBlock(id));
+  });
+
+  app.get("/scripts/:id/audio", async (request, reply) => {
+    const { id } = z.object({ id: z.string().min(1) }).parse(request.params);
+    const block = await getScriptBlock(id);
+    if (!block) throw new HttpError(404, "Bloque de guion no encontrado");
+    if (!block.audioPath || block.audioStatus !== "RENDERED") throw new HttpError(404, "El bloque no tiene audio renderizado");
+    let raw: Buffer;
+    try {
+      raw = await readFile(block.audioPath);
+    } catch {
+      throw new HttpError(404, "Archivo de audio no disponible");
+    }
+    const wav = raw.length >= 4 && raw.subarray(0, 4).toString("ascii") === "RIFF" ? raw : wrapPcmInWav(raw);
+    return reply.header("content-type", "audio/wav").header("cache-control", "no-store").send(wav);
+  });
+  // --- fin grupo /scripts ---
+
   app.get("/health", async () => ({ status: "ok" }));
   app.get("/ready", async () => {
     await prisma.$queryRaw`select 1`;
