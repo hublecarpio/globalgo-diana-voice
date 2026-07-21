@@ -280,6 +280,8 @@ function processFramedBuffer(socket: net.Socket, chunk: Buffer, state: Connectio
             if (result.ok) {
               // El Redirect saca el canal de AudioSocket: no enviar frame de
               // terminacion (mataria la llamada); cerrar solo nuestro lado.
+              // Descartar la sesion realtime preconectada para no fugar el WS de OpenAI.
+              takePreparedRealtimeSession(state.sessionId)?.disposePrepared("bulk_transferred");
               state.finished = true;
               finishVoiceSession(state.sessionId, "COMPLETED").catch((error) => logger.error({ error }, "Bulk transfer finish failed"));
               return;
@@ -287,6 +289,7 @@ function processFramedBuffer(socket: net.Socket, chunk: Buffer, state: Connectio
             // Sin puente posible: continuar con el flujo normal de DIANA.
           } else if (bulkDecision === "hangup") {
             logger.info({ sessionId: state.sessionId }, "Bulk dialer: grupo ya atendido; cortando llamada");
+            takePreparedRealtimeSession(state.sessionId)?.disposePrepared("bulk_hangup");
             state.finished = true;
             finishVoiceSession(state.sessionId, "COMPLETED").catch((error) => logger.error({ error }, "Bulk hangup finish failed"));
             try {
@@ -338,6 +341,8 @@ function processFramedBuffer(socket: net.Socket, chunk: Buffer, state: Connectio
       }
       continue;
     }
+    // Tras un puente/cierre no procesar mas audio: el canal ya no es nuestro.
+    if (state.finished) continue;
     if (type === 0x10) {
       processAudioFrame(socket, state, payload);
       continue;
