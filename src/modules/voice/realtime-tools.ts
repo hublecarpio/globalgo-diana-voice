@@ -1,5 +1,7 @@
 import type { Prisma } from "@prisma/client";
 import { prisma } from "../../config/database.js";
+import { env } from "../../config/env.js";
+import { logger } from "../../config/logger.js";
 import { spokenCount, spokenSoles } from "../conversation/spoken-money.js";
 import { getStageStrategy } from "../conversation/stage.strategy.js";
 import type { CustomerSnapshot } from "../customers/customer.types.js";
@@ -624,6 +626,51 @@ export function birthDateMatches(customerBirth: Date | string, said: string): bo
   return false;
 }
 
+/**
+ * Fallback inteligente: pregunta a un LLM si la fecha hablada equivale a la
+ * esperada. Solo se invoca cuando el parsing deterministico fallo. Timeout
+ * corto y fail-closed (ante error, NO valida).
+ */
+export async function semanticBirthDateMatch(customerBirth: Date | string, said: string): Promise<boolean> {
+  if (!env.OPENAI_API_KEY) return false;
+  const iso = typeof customerBirth === "string" ? customerBirth.slice(0, 10) : customerBirth.toISOString().slice(0, 10);
+  try {
+    const response = await fetch("https://api.openai.com/v1/responses", {
+      method: "POST",
+      signal: AbortSignal.timeout(2500),
+      headers: { "content-type": "application/json", authorization: `Bearer ${env.OPENAI_API_KEY}` },
+      body: JSON.stringify({
+        model: env.OPENAI_LLM_MODEL,
+        store: false,
+        input: [{
+          role: "user",
+          content: `Un cliente peruano dijo su fecha de nacimiento por telefono: "${said}". ¿Corresponde exactamente a la fecha ${iso} (formato aaaa-mm-dd)? Considera formatos hablados en español (numeros en palabras, año en dos digitos, mes en palabras). Responde solo el JSON.`
+        }],
+        text: {
+          format: {
+            type: "json_schema",
+            name: "date_match",
+            strict: true,
+            schema: {
+              type: "object",
+              properties: { match: { type: "boolean" } },
+              required: ["match"],
+              additionalProperties: false
+            }
+          }
+        }
+      })
+    });
+    if (!response.ok) return false;
+    const payload: any = await response.json();
+    const text = payload.output_text ?? payload.output?.[0]?.content?.[0]?.text ?? "";
+    return Boolean(JSON.parse(text).match);
+  } catch (error) {
+    logger.warn({ error: (error as Error).message }, "semanticBirthDateMatch fallo; se mantiene el rechazo deterministico");
+    return false;
+  }
+}
+
 export type RealtimeToolResult = { output: string; endCall?: "hangup" | "transfer" };
 
 export async function handleRealtimeTool(session: any, name: string, args: Record<string, any>): Promise<RealtimeToolResult> {
@@ -631,7 +678,12 @@ export async function handleRealtimeTool(session: any, name: string, args: Recor
 
   if (name === "validate_identity") {
     if (!customer) return { output: JSON.stringify({ valid: false, message: "Sin datos de cliente." }) };
-    const valid = birthDateMatches(customer.birthDate, String(args.birth_date ?? ""));
+    const saidDate = String(args.birth_date ?? "");
+    let valid = birthDateMatches(customer.birthDate, saidDate);
+    // Juez semantico LLM: antes de rechazar por parsing, un modelo compara la
+    // fecha dicha (en cualquier formato hablado) contra la esperada. La fecha
+    // esperada solo la ve este juez (respuesta binaria), nunca el modelo que habla.
+    if (!valid && saidDate.trim()) valid = await semanticBirthDateMatch(customer.birthDate, saidDate);
     if (session.callId) {
       await prisma.call.update({
         where: { id: session.callId },

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { buildRetellPrompt } from "../../src/modules/conversation/prompt.factory.js";
 import { getStageStrategy } from "../../src/modules/conversation/stage.strategy.js";
 import { buildRealtimeGreetingInstructions, buildRealtimeInstructions } from "../../src/modules/voice/realtime-tools.js";
@@ -446,5 +446,27 @@ describe("birthDateMatches fechas en palabras (caso real Cesar)", () => {
     expect(birthDateMatches("1974-10-10", "once de octubre mil novecientos setenta y cuatro")).toBe(false);
     expect(birthDateMatches("1974-10-10", "diez de noviembre del setenta y cuatro")).toBe(false);
     expect(birthDateMatches("1974-10-10", "diez de octubre del ochenta y cuatro")).toBe(false);
+  });
+});
+
+describe("semanticBirthDateMatch (juez LLM de fechas)", () => {
+  it("valida cuando el LLM confirma equivalencia", async () => {
+    vi.stubEnv("OPENAI_API_KEY", "test-key");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ output_text: JSON.stringify({ match: true }) }), { status: 200 })));
+    const { semanticBirthDateMatch } = await import("../../src/modules/voice/realtime-tools.js");
+    expect(await semanticBirthDateMatch("1974-10-10", "el diez del diez del setenta y cuatro pe")).toBe(true);
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  it("fail-closed: error o negativa del LLM no valida", async () => {
+    vi.stubEnv("OPENAI_API_KEY", "test-key");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("boom", { status: 500 })));
+    const { semanticBirthDateMatch } = await import("../../src/modules/voice/realtime-tools.js");
+    expect(await semanticBirthDateMatch("1974-10-10", "cualquier cosa")).toBe(false);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ output_text: JSON.stringify({ match: false }) }), { status: 200 })));
+    expect(await semanticBirthDateMatch("1974-10-10", "cinco de marzo del ochenta")).toBe(false);
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
   });
 });
