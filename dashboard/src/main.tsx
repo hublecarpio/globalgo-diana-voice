@@ -32,11 +32,12 @@ import {
 } from "lucide-react";
 import "./styles.css";
 import { staticDemoEnabled, staticGet, staticPatch, staticPost } from "./demoStore";
+import CallCenterView from "./CallCenterView";
 
 const apiBase = import.meta.env.VITE_API_URL ?? "http://localhost:3000";
 const useStaticDemo = staticDemoEnabled();
 
-type View = "dashboard" | "demo" | "voice" | "customers" | "campaigns" | "dialer" | "calls" | "promises" | "escalations" | "scripts" | "quality" | "debug" | "settings";
+type View = "dashboard" | "demo" | "voice" | "customers" | "campaigns" | "dialer" | "callcenter" | "calls" | "promises" | "escalations" | "scripts" | "quality" | "debug" | "settings";
 type Row = Record<string, any>;
 type GroupCount<T extends string> = { _count: number } & Record<T, string | number | null>;
 type Summary = {
@@ -143,6 +144,7 @@ const navItems: Array<{ view: View; label: string; icon: typeof Home }> = [
   { view: "customers", label: "Clientes", icon: Users },
   { view: "campaigns", label: "Campañas", icon: Megaphone },
   { view: "dialer", label: "Cola de llamadas", icon: Phone },
+  { view: "callcenter", label: "Call Center", icon: Radio },
   { view: "calls", label: "Llamadas", icon: Phone },
   { view: "promises", label: "Promesas", icon: Wallet },
   { view: "escalations", label: "Derivaciones", icon: Headphones },
@@ -1422,6 +1424,7 @@ function App() {
     customers: "Alta, seleccion y contacto de clientes",
     campaigns: "Grupos de clientes y reglas de llamada",
     dialer: "Ejecucion y seguimiento de llamadas",
+    callcenter: "Campañas bulk, puenteo al operador y escucha en vivo",
     calls: "Resultados y conversaciones registradas",
     promises: "Acuerdos obtenidos durante las llamadas",
     escalations: "Casos que requieren gestion humana",
@@ -1448,6 +1451,7 @@ function App() {
         {view === "customers" && <CustomersView customers={customers} asteriskStatus={asteriskStatus} select={setSelected} refresh={refresh} setActiveCustomerId={setSelectedCustomerId} selectedCustomerIds={selectedCustomerIds} setSelectedCustomerIds={setSelectedCustomerIds} openCampaigns={() => setView("campaigns")} />}
         {view === "campaigns" && <CampaignsView campaigns={campaigns} customers={customers} selectedCustomerIds={selectedCustomerIds} setSelectedCustomerIds={setSelectedCustomerIds} select={setSelected} refresh={refresh} openOperation={() => setView("dialer")} />}
         {view === "dialer" && <DialerView campaigns={campaigns} dialerQueue={dialerQueue} actionResult={dialerActionResult} running={runningCampaignId} runNext={runCampaignNext} runBatch={runCampaignBatch} select={setSelected} />}
+        {view === "callcenter" && <CallCenterView />}
         {view === "calls" && <CallsView calls={calls} select={setSelected} />}
         {view === "promises" && <PromisesView promises={promises} select={setSelected} refresh={refresh} />}
         {view === "escalations" && <EscalationsView escalations={escalations} select={setSelected} refresh={refresh} />}

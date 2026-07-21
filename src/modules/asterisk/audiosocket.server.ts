@@ -11,6 +11,8 @@ import {
 import { synthesizeSpeech, transcribePcm16leBase64 } from "../voice/openai-audio.service.js";
 import { smoothPcm16 } from "../voice/audio-processing.js";
 import { RealtimeCallSession, takePreparedRealtimeSession } from "../voice/realtime-session.js";
+import { notifyBulkSessionAttached } from "../voice/bulk-dialer.js";
+import { redirectSessionToOperator } from "./ami.client.js";
 
 type AudioSocketState = {
   server?: net.Server;
@@ -259,9 +261,37 @@ function processFramedBuffer(socket: net.Socket, chunk: Buffer, state: Connectio
           sessionId: uuid,
           channelId: state.channelId,
           remoteAddress: socket.remoteAddress
-        }).then((session) => {
+        }).then(async (session) => {
           if (session) state.sessionId = session.id;
           logger.info({ sessionId: state.sessionId, audioSocketUuid: uuid, linked: Boolean(session?.customerId) }, "AudioSocket UUID received");
+
+          // Call center bulk: si la sesion pertenece a un grupo, la primera en
+          // contestar se puentea al operador humano; las demas se cortan.
+          const bulkDecision = notifyBulkSessionAttached(state.sessionId);
+          if (bulkDecision === "transfer") {
+            const result = await redirectSessionToOperator(state.sessionId).catch((error: any) => ({
+              ok: false as const, message: error?.message ?? "redirect fallo"
+            }));
+            logger.info({ sessionId: state.sessionId, result }, "Bulk dialer: puente al operador");
+            if (result.ok) {
+              // El Redirect saca el canal de AudioSocket: no enviar frame de
+              // terminacion (mataria la llamada); cerrar solo nuestro lado.
+              state.finished = true;
+              finishVoiceSession(state.sessionId, "COMPLETED").catch((error) => logger.error({ error }, "Bulk transfer finish failed"));
+              return;
+            }
+            // Sin puente posible: continuar con el flujo normal de DIANA.
+          } else if (bulkDecision === "hangup") {
+            logger.info({ sessionId: state.sessionId }, "Bulk dialer: grupo ya atendido; cortando llamada");
+            state.finished = true;
+            finishVoiceSession(state.sessionId, "COMPLETED").catch((error) => logger.error({ error }, "Bulk hangup finish failed"));
+            try {
+              socket.write(Buffer.from([0x00, 0x00, 0x00]));
+            } catch { /* noop */ }
+            socket.end();
+            return;
+          }
+
           if (env.VOICE_REALTIME_ENABLED && env.VOICE_PIPELINE_MODE === "realtime" && env.OPENAI_API_KEY) {
             sendSilence(socket, 200).catch((error) => logger.warn({ error }, "AudioSocket initial silence failed"));
             const prepared = takePreparedRealtimeSession(state.sessionId);

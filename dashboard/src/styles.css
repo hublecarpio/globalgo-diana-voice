@@ -2284,3 +2284,156 @@ td input[type="checkbox"],
     grid-template-columns: 1fr;
   }
 }
+
+/* ---- Call Center ---- */
+.pill.ccNeutral {
+  background: var(--line2);
+  color: var(--muted);
+}
+
+.ccOperatorBadge {
+  align-items: center;
+  background: var(--cian-bg);
+  border-radius: 99px;
+  color: var(--cian);
+  display: inline-flex;
+  font-size: 13px;
+  font-weight: 700;
+  gap: 7px;
+  padding: 7px 13px;
+}
+
+.ccCampaignForm textarea {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  min-height: 140px;
+  resize: vertical;
+}
+
+.ccPhonesField small {
+  margin-top: 5px;
+}
+
+.ccPollBadge {
+  align-items: center;
+  border-radius: 99px;
+  display: inline-flex;
+  font-size: 12px;
+  font-weight: 700;
+  gap: 7px;
+  padding: 6px 12px;
+}
+
+.ccPollBadge.live {
+  background: var(--verde-bg);
+  color: var(--verde);
+}
+
+.ccPollBadge.live svg {
+  animation: ccSpin 2s linear infinite;
+}
+
+.ccPollBadge.done {
+  background: var(--line2);
+  color: var(--muted);
+}
+
+.ccPollBadge.bad {
+  background: var(--rojo-bg);
+  color: var(--rojo);
+}
+
+@keyframes ccSpin {
+  to { transform: rotate(360deg); }
+}
+
+.ccGrid {
+  display: grid;
+  gap: 18px;
+  grid-template-columns: 1fr 1fr;
+}
+
+@media (max-width: 980px) {
+  .ccGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ccSession {
+  background: var(--line2);
+  border-radius: 7px;
+  font-size: 12px;
+  padding: 3px 7px;
+  word-break: break-all;
+}
+
+.ccSessionRow {
+  align-items: center;
+  border-top: 1px solid var(--line2);
+  display: flex;
+  gap: 14px;
+  justify-content: space-between;
+  margin-top: 14px;
+  padding-top: 14px;
+}
+
+.ccSessionRow > div {
+  display: grid;
+  gap: 5px;
+}
+
+.ccHint {
+  font-size: 12px;
+  margin: 12px 0 0;
+}
+
+.listenBar {
+  align-items: center;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  display: flex;
+  gap: 14px;
+  padding: 15px 18px;
+}
+
+.listenBar > div {
+  display: grid;
+  flex: 1;
+  gap: 3px;
+}
+
+.listenBar small {
+  color: var(--muted);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.listenBar.error {
+  border-color: var(--rojo);
+}
+
+.listenDot {
+  align-items: center;
+  background: var(--line2);
+  border-radius: 50%;
+  color: var(--muted);
+  display: inline-flex;
+  height: 38px;
+  justify-content: center;
+  width: 38px;
+}
+
+.listenDot.playing {
+  animation: listenPulse 1.4s ease-in-out infinite;
+  background: var(--verde-bg);
+  color: var(--verde);
+}
+
+@keyframes listenPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(31, 157, 87, 0.35); }
+  50% { box-shadow: 0 0 0 9px rgba(31, 157, 87, 0); }
+}
+
+.listenStop {
+  color: var(--rojo);
+}

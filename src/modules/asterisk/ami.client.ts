@@ -198,3 +198,112 @@ export async function originateAsteriskCall(input: OriginateInput) {
     audioSocketTarget: env.ASTERISK_AUDIOSOCKET_TARGET
   };
 }
+
+function readAmiEventList(socket: net.Socket, completeEvent: string, timeoutMs = 8_000) {
+  return new Promise<string[]>((resolve, reject) => {
+    let buffer = "";
+    const events: string[] = [];
+    const timeout = setTimeout(() => {
+      cleanup();
+      reject(new Error(`Timeout esperando ${completeEvent} de AMI`));
+    }, timeoutMs);
+    const cleanup = () => {
+      clearTimeout(timeout);
+      socket.off("data", onData);
+      socket.off("error", onError);
+    };
+    const onError = (error: Error) => {
+      cleanup();
+      reject(error);
+    };
+    const onData = (chunk: Buffer) => {
+      buffer += chunk.toString("utf8");
+      const parts = buffer.split(/\r\n\r\n|\n\n/);
+      buffer = parts.pop() ?? "";
+      for (const message of parts) {
+        if (!message.trim()) continue;
+        events.push(message);
+        if (new RegExp(`Event:\\s*${completeEvent}`, "i").test(message)) {
+          cleanup();
+          resolve(events);
+          return;
+        }
+      }
+    };
+    socket.on("data", onData);
+    socket.on("error", onError);
+  });
+}
+
+function amiField(message: string, field: string): string | undefined {
+  const match = message.match(new RegExp(`^${field}:\\s*(.+)$`, "im"));
+  return match?.[1]?.trim();
+}
+
+/**
+ * Busca el canal Asterisk que pertenece a una sesion de voz (variable de canal
+ * DIANA_SESSION_ID puesta en el Originate). Devuelve el nombre del canal que
+ * corre AudioSocket (leg Local ;1 en modo local) o null si no se encuentra.
+ */
+export async function findChannelForSession(sessionId: string): Promise<string | null> {
+  const socket = await connectAmi();
+  try {
+    writeAmiAction(socket, { Action: "CoreShowChannels", ActionID: `csc-${randomUUID()}` });
+    const events = await readAmiEventList(socket, "CoreShowChannelsComplete");
+    const channels = events
+      .filter((message) => /Event:\s*CoreShowChannel\b/i.test(message))
+      .map((message) => amiField(message, "Channel"))
+      .filter((name): name is string => Boolean(name));
+
+    for (const channel of channels) {
+      writeAmiAction(socket, {
+        Action: "Getvar",
+        Channel: channel,
+        Variable: "DIANA_SESSION_ID",
+        ActionID: `getvar-${randomUUID()}`
+      });
+      const response = await readAmiResponse(socket, 4_000).catch(() => null);
+      if (response && amiField(response.raw, "Value") === sessionId) return channel;
+    }
+    return null;
+  } finally {
+    writeAmiAction(socket, { Action: "Logoff", ActionID: `logoff-${randomUUID()}` });
+    socket.end();
+  }
+}
+
+export type TransferResult = { ok: boolean; channel?: string; message: string };
+
+/**
+ * Puentea la llamada de una sesion al operador humano (TRANSFER_NUMBER):
+ * redirige via AMI el canal que corre AudioSocket al contexto [diana-transfer],
+ * que marca al operador por el trunk. El AudioSocket se cierra solo al salir el
+ * canal de la aplicacion.
+ */
+export async function redirectSessionToOperator(sessionId: string): Promise<TransferResult> {
+  if (!env.TRANSFER_NUMBER?.trim()) return { ok: false, message: "TRANSFER_NUMBER no configurado" };
+  if (env.ASTERISK_AMI_MODE === "mock") {
+    mockAmiState.originates += 0;
+    return { ok: true, channel: "Mock/transfer", message: "Transferencia simulada (AMI mock)" };
+  }
+  const channel = await findChannelForSession(sessionId);
+  if (!channel) return { ok: false, message: `No se encontro canal activo para la sesion ${sessionId}` };
+
+  const socket = await connectAmi();
+  try {
+    writeAmiAction(socket, {
+      Action: "Redirect",
+      Channel: channel,
+      Context: "diana-transfer",
+      Exten: "s",
+      Priority: 1,
+      ActionID: `redirect-${randomUUID()}`
+    });
+    const response = await readAmiResponse(socket, 6_000);
+    const ok = response.response?.toLowerCase() === "success";
+    return { ok, channel, message: response.message ?? (ok ? "Canal redirigido a operador" : "Redirect rechazado") };
+  } finally {
+    writeAmiAction(socket, { Action: "Logoff", ActionID: `logoff-${randomUUID()}` });
+    socket.end();
+  }
+}

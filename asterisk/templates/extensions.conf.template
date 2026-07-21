@@ -23,3 +23,10 @@ exten => s,1,NoOp(Inbound DIANA call)
 exten => _X.,1,NoOp(Outbound DIANA fallback dialplan)
  same => n,Dial(PJSIP/${EXTEN}@${ASTERISK_TRUNK_ENDPOINT},45)
  same => n,Hangup()
+
+; Puente a operador humano: la API redirige aqui (AMI Redirect) el canal que
+; corria AudioSocket cuando DIANA transfiere la llamada.
+[diana-transfer]
+exten => s,1,NoOp(DIANA transfer to human operator ${TRANSFER_NUMBER})
+ same => n,Dial(PJSIP/${TRANSFER_NUMBER}@${ASTERISK_TRUNK_ENDPOINT},60)
+ same => n,Hangup()

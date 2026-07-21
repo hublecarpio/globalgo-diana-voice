@@ -198,6 +198,22 @@ export async function buildApp() {
     const turn = await processVoiceTurn({ sessionId: session.id, text: body.text });
     return { session, turn };
   });
+  app.post("/voice/calls/bulk", async (request) => {
+    const body = z.object({
+      customerIds: z.array(z.string().uuid()).min(1).max(20),
+      mode: z.enum(["diana", "transfer_first_answer"]).default("transfer_first_answer")
+    }).parse(request.body);
+    const { startBulkDial } = await import("./modules/voice/bulk-dialer.js");
+    const result = await startBulkDial({ customerIds: body.customerIds, mode: body.mode, requestedBy: "api-bulk" });
+    return result;
+  });
+  app.get("/voice/calls/bulk/:groupId", async (request) => {
+    const params = z.object({ groupId: z.string() }).parse(request.params);
+    const { bulkGroupStatus } = await import("./modules/voice/bulk-dialer.js");
+    const status = bulkGroupStatus(params.groupId);
+    if (!status) throw new HttpError(404, "Bulk group not found");
+    return status;
+  });
   app.post("/voice/calls/originate", async (request, reply) => {
     const body = z.object({
       customerId: z.string().uuid(),

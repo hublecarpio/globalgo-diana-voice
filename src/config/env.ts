@@ -85,6 +85,8 @@ const envSchema = z.object({
   OUTBOUND_MIN_ATTEMPTS: z.coerce.number().default(5),
   OUTBOUND_RETRY_DELAYS_SECONDS: z.string().default("90,300,900,3600"),
   TRANSFER_NUMBER: z.string().optional(),
+  CALLCENTER_MAX_CONCURRENT: z.coerce.number().int().min(1).max(20).default(3),
+  CALLCENTER_RING_TIMEOUT_MS: z.coerce.number().default(35_000),
   STT_PROVIDER: z.enum(["auto", "openai", "deepgram"]).default("openai"),
   DEEPGRAM_API_KEY: z.string().optional(),
   DEEPGRAM_STT_MODEL: z.string().default("nova-3"),

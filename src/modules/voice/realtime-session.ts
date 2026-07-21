@@ -692,9 +692,23 @@ export class RealtimeCallSession {
     } catch {
       // noop
     }
+    // Transferencia a operador humano: puentear ANTES de tocar el socket. El
+    // Redirect saca el canal de AudioSocket; enviar el frame de terminacion
+    // aqui colgaria la llamada en vez de transferirla.
+    let transferred = false;
+    if (reason === "transfer_requested" && env.TRANSFER_NUMBER?.trim()) {
+      try {
+        const { redirectSessionToOperator } = await import("../asterisk/ami.client.js");
+        const result = await redirectSessionToOperator(this.sessionId);
+        transferred = result.ok;
+        this.log.info({ result }, "Transferencia de llamada a operador humano");
+      } catch (error) {
+        this.log.warn({ error }, "Puente a operador fallo; se cuelga con despedida ya dicha");
+      }
+    }
     if (this.socket && !this.socket.destroyed) {
       try {
-        this.socket.write(Buffer.from([0x00, 0x00, 0x00]));
+        if (!transferred) this.socket.write(Buffer.from([0x00, 0x00, 0x00]));
         this.socket.end();
       } catch {
         // noop
