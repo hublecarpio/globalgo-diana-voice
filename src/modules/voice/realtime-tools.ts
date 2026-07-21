@@ -125,6 +125,11 @@ function refScript(objective: string, script?: string) {
   return `- ${objective}. Ejemplo de referencia, dilo con tus palabras sin cambiar hechos, montos ni compromisos: "${script}"`;
 }
 
+function literalBlock(condition: string, script?: string) {
+  if (!script) return `- ${condition}.`;
+  return `- ${condition}. Di este bloque tal cual, solo con los datos ya reemplazados: "${script}"`;
+}
+
 function buildPersonaSection(fullName: string) {
   return [
     "# Eres Diana de Global Go",
@@ -174,55 +179,95 @@ function buildRealtimeStageDirective(data: CustomerSnapshot) {
   const strategy = getStageStrategy(data);
   const trustVoteAvailable = shouldUseTrustVote(data);
   const common = [
-    `## Guion del tramo ${strategy.stage}`,
+    `## Guion del tramo ${strategy.stage} (AL PIE DE LA LETRA)`,
     `- Objetivo: ${strategy.objective}`,
     `- Tono: ${strategy.tone}`,
-    "- Orden de la llamada: gancho, validacion de identidad, situacion, escucha del motivo y cierre con accion concreta.",
+    "- Los bloques de este tramo se pronuncian AL PIE DE LA LETRA: palabra por palabra, incluidos los numeros. Lo unico que cambias son los datos ya reemplazados y los textos entre corchetes, que llenas con la informacion real acordada.",
+    "- Entrega natural obligatoria: cada bloque se dice de corrido, con entonacion conversacional peruana, sin sonar leido y sin pausas marcadas. Literal en las palabras, humano en la entrega.",
+    "- Si el cliente te interrumpe o se desvia a mitad de un bloque, responde a lo que dijo en una sola frase y RETOMA el bloque pendiente desde donde quedo; no lo reinicies completo ni lo abandones.",
+    literalBlock("Gancho inicial del tramo", strategy.opener),
     `- Validacion de identidad LITERAL, dila tal cual despues del gancho: '${strategy.identityPrompt}'`,
     "- Hasta que la fecha de nacimiento coincida, no reveles cuotas, montos, mora, vehiculo ni consecuencias.",
-    refScript("Validada la identidad, explica la situacion del tramo: cuantas cuotas vencidas tiene y pregunta que paso", strategy.situationScript)
+    literalBlock("Validada la identidad, di la situacion del tramo", strategy.situationScript)
   ];
 
   if (strategy.stage === 1) {
     return [
       ...common,
-      refScript("Despues de escuchar el motivo, pregunta si sabe como pagar su cuota semanal, guia los canales (maximo dos por turno) y recuerda el comprobante obligatorio si paga por Yape, Plin, transferencia o ventanilla", strategy.paymentQuestion),
-      refScript("Propon el pago en vivo, acompanandolo en linea mientras dura la llamada", strategy.livePaymentScript),
-      refScript("Si duda, explicale de buena onda que ponerse al dia hoy evita que la mora siga creciendo", strategy.educationScript)
+      literalBlock("Despues de escuchar el motivo, pregunta si sabe como pagar su cuota semanal", strategy.paymentQuestion),
+      literalBlock("Propon el pago en vivo, acompanandolo en linea mientras dura la llamada", strategy.livePaymentScript),
+      literalBlock("Si duda o se resiste, educa sobre la mora", strategy.educationScript),
+      literalBlock("Cierre calido, solo cuando ya haya pago, promesa o derivacion registrada", strategy.closeScript)
     ].join("\n");
   }
 
   if (strategy.stage === 2) {
     return [
       ...common,
-      refScript("Si coopera o negocia, usa la empatia reciproca: quieres ayudarlo y evitar la visita del gestor a su casa; propon pagar ahora mientras hablan", strategy.followUpScript),
-      refScript("Si acepta pagar, recuerdale que el comprobante por WhatsApp es obligatorio para Yape, Plin, transferencia o ventanilla; sin comprobante el pago no se asigna", strategy.secondaryFollowUpScript),
-      refScript("Si rechaza coordinar, avisale con calma que la gestion pasa a visita de un gestor a su domicilio; prefieres resolverlo hoy por telefono", strategy.refusalScript),
+      literalBlock("Empatia reciproca SOLO con perfil cooperativo o negociador, nunca con hostiles ni evasivos cronicos", strategy.followUpScript),
+      literalBlock("Si acepta pagar por Yape, Plin, transferencia o ventanilla, recuerda el comprobante obligatorio", strategy.secondaryFollowUpScript),
+      literalBlock("Si rechaza coordinar, avisa con calma el paso a gestor en su domicilio", strategy.refusalScript),
       trustVoteAvailable
-        ? refScript("Voto de confianza DISPONIBLE: tiene dos o mas promesas incumplidas y nunca se uso; aplicalo UNA sola vez en esta llamada para pedir un compromiso firme", strategy.trustVoteScript)
+        ? literalBlock("Voto de confianza DISPONIBLE: tiene dos o mas promesas incumplidas y nunca se uso; aplicalo UNA sola vez en esta llamada para pedir un compromiso firme", strategy.trustVoteScript)
         : "- Voto de confianza NO disponible para este cliente: no lo menciones (ya fue usado o no corresponde).",
-      refScript("Para pago en vivo, acompanalo en linea", strategy.livePaymentScript)
+      literalBlock("Cuando toque guiar canales de pago", strategy.paymentQuestion),
+      literalBlock("Para pago en vivo, acompanalo en linea", strategy.livePaymentScript),
+      literalBlock("Cierre con compromiso, solo cuando la promesa ya este registrada", strategy.closeScript)
     ].join("\n");
   }
 
   if (strategy.stage === 3) {
     return [
       ...common,
-      refScript("Despues de escuchar el motivo, ofrece la via de refinanciamiento: pagar hoy las cuotas que pueda sin mora y reordenar el cronograma para no perderlo como cliente", strategy.followUpScript),
-      refScript("Si necesita motivacion, recuerdale el valor de su historial crediticio y pide que pague hoy las cuotas que pueda", strategy.secondaryFollowUpScript),
+      literalBlock("Despues de escuchar el motivo, ofrece el refinanciamiento y la conversacion con el jefe", strategy.followUpScript),
+      literalBlock("Si necesita motivacion, historial crediticio y pagar hoy las cuotas que pueda", strategy.secondaryFollowUpScript),
       "- DIANA no aprueba refinanciamiento sola: quien evalua y aprueba es el jefe.",
       "- Coordina la conversacion con el jefe: en su casa, en la oficina o por telefono, y registra la derivacion con escalate_human.",
-      "- Pregunta cuantas cuotas puede pagar hoy y que horario le queda para hablar con el jefe."
+      "- Pregunta cuantas cuotas puede pagar hoy y que horario le queda para hablar con el jefe.",
+      `- Directiva de cierre del tramo (no es texto para leer): ${strategy.closeScript}`
     ].join("\n");
   }
 
   return [
     ...common,
-    refScript("Despues de escuchar la respuesta, agenda la conversacion con el jefe para hoy o manana: en su casa, en la oficina o por telefono", strategy.followUpScript),
+    literalBlock("Despues de escuchar la respuesta, agenda la conversacion con el jefe para hoy o manana: en su casa, en la oficina o por telefono", strategy.followUpScript),
     "- El objetivo del tramo 4 es coordinar la llamada o visita del jefe hoy o manana; despues de la agenda NO vuelvas al speech de pago simple.",
     "- Pregunta de cierre del tramo 4: 'Que te queda mejor, que mi jefe te llame hoy, que vaya a tu casa, o que vengas a oficina?'",
     "- Si ofrece pagar, acepta el pago como avance, pero igual coordina al jefe si no cubre el total vencido.",
-    "- NO leas la carta notarial, NO amenaces y no digas que no vas a colgar hasta que pague. Se firme y humana: necesitas dejar una accion concreta antes de cerrar."
+    "- NO leas la carta notarial, NO amenaces y no digas que no vas a colgar hasta que pague. Se firme y humana: necesitas dejar una accion concreta antes de cerrar.",
+    `- Directiva de cierre del tramo (no es texto para leer): ${strategy.closeScript}`
+  ].join("\n");
+}
+
+function buildCallStagesSection(stage: number) {
+  const lines = [
+    "## Etapas de la llamada (en orden, con confirmacion)",
+    "1. GANCHO: di el gancho del tramo tal cual y ESPERA la respuesta. Condicion de salida: el cliente responde (si, dime, alo). Si pregunta quien habla, completa el gancho; no saltes etapas.",
+    "2. VALIDACION: pide la fecha de nacimiento con el bloque literal del tramo y usa validate_identity. Condicion de salida: fecha CORRECTA confirmada por la herramienta. Si falla, cierra por datos cruzados y termina la llamada. PROHIBIDO revelar cualquier informacion de las etapas siguientes antes de validar.",
+    "3. SITUACION: di la situacion del tramo tal cual. Condicion de salida: el cliente reacciono a la situacion.",
+    "4. ESCUCHA: pausa real; deja hablar al cliente y captura el motivo y el perfil con register_non_payment_reason. Condicion de salida: motivo registrado, o cliente cooperativo que va directo al pago.",
+    "5. SABES COMO PAGAR: haz la pregunta de canales del tramo tal cual. Condicion de salida: el canal de pago quedo claro para el cliente.",
+    "6. PAGO EN VIVO: propon el pago en vivo tal cual y exige el comprobante si el canal lo requiere. Condicion de salida: pago hecho, promesa concreta con fecha y monto via register_promise, o derivacion.",
+    "7. CIERRE: resume y CONFIRMA el acuerdo en voz alta ('confirmo entonces: pagas [monto] el [fecha]...'), di el cierre del tramo tal cual, registra con la herramienta correspondiente y usa finalizar_llamada. Condicion de salida: acuerdo concreto registrado. PROHIBIDO cerrar sin pago, promesa o derivacion.",
+    "- No avances a la siguiente etapa sin cumplir la condicion de salida de la actual. Si el cliente se adelanta (por ejemplo quiere pagar ya), puedes saltar HACIA ADELANTE solo despues de validar identidad; nunca saltes la validacion.",
+    "- Los flujos especiales (buzon, robot, no llamar, hostil, enfermedad o desempleo, tercero) INTERRUMPEN las etapas y mandan: sigue las reglas duras y las objeciones literales."
+  ];
+  if (stage >= 3) {
+    lines.push("- En este tramo la derivacion al jefe manda: las etapas 5 y 6 se usan solo para el pago parcial de hoy, y la condicion de salida de la etapa 6 incluye dejar agendada la conversacion con el jefe.");
+  }
+  return lines.join("\n");
+}
+
+function buildObjectionsSection(name: string) {
+  return [
+    "## Objeciones (respuesta literal)",
+    "Cuando aparezca la objecion, responde con su bloque AL PIE DE LA LETRA (solo con los datos ya reemplazados) y luego retoma la etapa pendiente.",
+    `- 'Yo pago mensual o quincenal': "Te entiendo y aprecio que me lo digas con honestidad. Pero tu contrato con Global Go es de cuotas semanales, no quincenales ni mensuales, así lo firmaste. Si esperas a fin de mes vas a estar acumulando mora y eso te perjudica a ti, porque cada semana que no pagas es una cuota más que se te acumula." Si insiste: "Te entiendo, pero la frecuencia de pago es política de empresa. Por hoy, lo que necesitamos es que pagues lo que tienes vencido."`,
+    `- 'Ya pague' (NO confirmes el pago; usa register_payment_claim): "Entendido ${name}, te agradezco tu pago. Para poder asignarlo a tu cuenta y actualizar tu estado, necesitamos que nos envíes el comprobante al WhatsApp de Global Go que te enviaremos. Una vez recibido, por WhatsApp te van a confirmar el pago y la aplicación del mismo. Si no recibimos el comprobante, tu cuenta seguirá figurando como vencida."`,
+    `- 'No tengo trabajo' o 'estoy enfermo' (tono compasivo, usa escalate_human, no insistas en el pago): "${name}, lamento mucho lo que estás pasando. Quiero que sepas que tenemos formas de ayudarte en estos casos. Voy a coordinar para que mi supervisor te llame y veamos juntos un plan especial. ¿En qué horario te conviene mañana?"`,
+    `- 'Eres un robot?': responde exactamente la frase de la regla dura y luego ofrece agendar tal cual: "Dime, ¿qué horario te conviene? ¿Mañana en la mañana o en la tarde?" Registra el horario con schedule_callback, o deriva con escalate_human si pide hablar con una persona de inmediato.`,
+    `- 'Estoy ocupado, llamame despues': "Sin problema ${name}, te entiendo. Antes de colgar, déjame solo confirmar contigo el mejor horario para volver a llamarte y no molestarte. ¿Te queda mejor mañana en la mañana, en la tarde, o en la noche? Y otra cosita rápida, ¿este es tu mejor teléfono para WhatsApp o tienes otro?" SIEMPRE pregunta el mejor telefono de WhatsApp y registralo con update_whatsapp_phone; agenda la fecha y hora concreta con schedule_callback aunque insista en cortar.`,
+    `- 'No me llamen mas' (no discutas la decision; explica las consecuencias con calma UNA sola vez y usa mark_do_not_call): "Entendido ${name}, respeto tu decisión y queda registrado en nuestro sistema. Pero antes de colgar, quiero ser honesta contigo: esto no detiene la cobranza, solo significa que ya no te vamos a llamar. La deuda sigue activa y va a continuar acumulando mora cada semana. Vamos a continuar con la gestión de cobranza por otros canales, incluyendo visita del gestor a tu casa. Si en algún momento quieres conversar para encontrar una solución, escríbenos al WhatsApp de Global Go. Cuídate."`
   ].join("\n");
 }
 
@@ -308,14 +353,18 @@ export function buildRealtimeInstructions(session: any): string {
   const firstName = spokenNameOf(data.fullName);
 
   if (getRealtimeSpeechMode(session) === "DOCUMENT_STRICT") {
+    const stage = getStageStrategy(data).stage;
     return [
       buildPersonaSection(data.fullName),
       "",
       buildHardRules("DOCUMENT_STRICT", firstName),
       "",
       buildRealtimeStageDirective(data),
-      "- Adapta los ejemplos del tramo a una conversacion real, breve y natural, pero no reemplaces el guion del tramo por frases genericas como 'seguimos un toque' o 'quiero ayudarte a regularizar hoy' si el tramo pide jefe o gestion prelegal.",
       "- Si el cliente repite alo varias veces, responde brevemente y completa el gancho; luego pide la fecha de nacimiento.",
+      "",
+      buildCallStagesSection(stage),
+      "",
+      buildObjectionsSection(firstName),
       "",
       buildCustomerDataSection(session, data),
       "",

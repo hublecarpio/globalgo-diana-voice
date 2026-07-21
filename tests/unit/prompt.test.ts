@@ -212,9 +212,88 @@ describe("realtime DOCUMENT_STRICT invariants (a-q)", () => {
     expect(strictPrompt).not.toContain("GANCHO LITERAL");
   });
 
-  it("presents stage scripts as reference examples instead of forced recitation", () => {
-    expect(strictPrompt).toContain("Ejemplo de referencia, dilo con tus palabras sin cambiar hechos, montos ni compromisos");
-    expect(strictPrompt).not.toContain("di literalmente la situacion del tramo");
+  it("mandates literal recitation of the stage blocks with the exact getStageStrategy texts", () => {
+    const strategy = getStageStrategy({ fullName: "Maria Cliente", delinquencyStage: 2, currentOverdueInstallments: 3 });
+    expect(strictPrompt).toContain("AL PIE DE LA LETRA");
+    expect(strictPrompt).toContain("Di este bloque tal cual, solo con los datos ya reemplazados");
+    expect(strictPrompt).not.toContain("Ejemplo de referencia, dilo con tus palabras");
+    expect(strictPrompt).toContain(strategy.opener);
+    expect(strictPrompt).toContain(strategy.situationScript);
+    expect(strictPrompt).toContain(strategy.followUpScript);
+    expect(strictPrompt).toContain(strategy.secondaryFollowUpScript!);
+    expect(strictPrompt).toContain(strategy.refusalScript!);
+    expect(strictPrompt).toContain(strategy.paymentQuestion);
+    expect(strictPrompt).toContain(strategy.livePaymentScript);
+    expect(strictPrompt).toContain(strategy.closeScript);
+  });
+
+  it("keeps natural delivery and resume-after-interruption rules for literal blocks", () => {
+    expect(strictPrompt).toContain("entonacion conversacional peruana");
+    expect(strictPrompt).toContain("sin sonar leido y sin pausas marcadas");
+    expect(strictPrompt).toContain("RETOMA el bloque pendiente desde donde quedo");
+    expect(strictPrompt).toContain("no lo reinicies completo ni lo abandones");
+  });
+
+  it("literal stage 1 blocks include payment education and warm close", () => {
+    const stage1 = getStageStrategy({ fullName: "Maria Cliente", delinquencyStage: 1, currentOverdueInstallments: 1 });
+    const prompt = buildRealtimeInstructions(makeSession());
+    expect(prompt).toContain(stage1.educationScript!);
+    expect(prompt).toContain(stage1.closeScript);
+    expect(prompt).toContain(stage1.paymentQuestion);
+  });
+
+  it("defines the seven call stages in order with exit-condition confirmation", () => {
+    expect(strictPrompt).toContain("## Etapas de la llamada (en orden, con confirmacion)");
+    const stages = [
+      "1. GANCHO",
+      "2. VALIDACION",
+      "3. SITUACION",
+      "4. ESCUCHA",
+      "5. SABES COMO PAGAR",
+      "6. PAGO EN VIVO",
+      "7. CIERRE"
+    ];
+    const positions = stages.map((label) => strictPrompt.indexOf(label));
+    positions.forEach((position) => expect(position).toBeGreaterThan(-1));
+    expect([...positions].sort((a, b) => a - b)).toEqual(positions);
+    expect(strictPrompt).toContain("Condicion de salida: fecha CORRECTA confirmada por la herramienta");
+    expect(strictPrompt).toContain("PROHIBIDO revelar cualquier informacion de las etapas siguientes antes de validar");
+  });
+
+  it("forbids advancing without exit condition and skipping identity validation", () => {
+    expect(strictPrompt).toContain("No avances a la siguiente etapa sin cumplir la condicion de salida de la actual");
+    expect(strictPrompt).toContain("saltar HACIA ADELANTE solo despues de validar identidad; nunca saltes la validacion");
+    expect(strictPrompt).toContain("INTERRUMPEN las etapas y mandan");
+  });
+
+  it("requires an out-loud confirmed agreement before closing", () => {
+    expect(strictPrompt).toContain("CONFIRMA el acuerdo en voz alta");
+    expect(strictPrompt).toContain("PROHIBIDO cerrar sin pago, promesa o derivacion");
+  });
+
+  it("subordinates stages 5 and 6 to the boss handoff in pre-legal stages", () => {
+    const stage3Full = buildRealtimeInstructions(makeSession({ currentOverdueInstallments: 6, delinquencyStage: 3 }));
+    expect(stage3Full).toContain("la derivacion al jefe manda");
+    expect(strictPrompt).not.toContain("la derivacion al jefe manda");
+  });
+
+  it("includes the literal objection responses from the brief", () => {
+    expect(strictPrompt).toContain("## Objeciones (respuesta literal)");
+    expect(strictPrompt).toContain("tu contrato con Global Go es de cuotas semanales, no quincenales ni mensuales, así lo firmaste");
+    expect(strictPrompt).toContain("la frecuencia de pago es política de empresa");
+    expect(strictPrompt).toContain("Si no recibimos el comprobante, tu cuenta seguirá figurando como vencida");
+    expect(strictPrompt).toContain("lamento mucho lo que estás pasando");
+    expect(strictPrompt).toContain("¿Te queda mejor mañana en la mañana, en la tarde, o en la noche?");
+    expect(strictPrompt).toContain("¿este es tu mejor teléfono para WhatsApp o tienes otro?");
+    expect(strictPrompt).toContain("esto no detiene la cobranza, solo significa que ya no te vamos a llamar");
+  });
+
+  it("objections keep hard-rule tooling and the legal-approved robot answer over the brief version", () => {
+    expect(strictPrompt).toContain("¿Mañana en la mañana o en la tarde?");
+    expect(strictPrompt).not.toContain("soy un asistente automatizado");
+    expect(strictPrompt).toContain("registralo con update_whatsapp_phone");
+    expect(strictPrompt).toContain("usa mark_do_not_call");
+    expect(strictPrompt).toContain("usa register_payment_claim");
   });
 
   it("masks tool latency with a spoken micro-confirmation", () => {
