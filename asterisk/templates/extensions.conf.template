@@ -28,5 +28,9 @@ exten => _X.,1,NoOp(Outbound DIANA fallback dialplan)
 ; corria AudioSocket cuando DIANA transfiere la llamada.
 [diana-transfer]
 exten => s,1,NoOp(DIANA transfer to human operator ${TRANSFER_NUMBER})
- same => n,Dial(PJSIP/${TRANSFER_NUMBER}@${ASTERISK_TRUNK_ENDPOINT},60)
+ ; r = ringback audible al cliente mientras timbra el operador (evita que
+ ; cuelgue por el silencio); g = si el operador no contesta, el cliente no se
+ ; corta seco sino que sigue el dialplan (aviso + colgado ordenado).
+ same => n,Dial(PJSIP/${TRANSFER_NUMBER}@${ASTERISK_TRUNK_ENDPOINT},60,rg)
+ same => n,NoOp(Operador no disponible: ${DIALSTATUS})
  same => n,Hangup()
