@@ -8,6 +8,7 @@ import bcrypt from "bcryptjs";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import Fastify from "fastify";
+import { WebSocketServer } from "ws";
 import { z } from "zod";
 import type { Call } from "@prisma/client";
 import { prisma } from "./config/database.js";
@@ -28,6 +29,7 @@ import { listRolePermissions } from "./modules/roles/role-policy.js";
 import { smsAdapter } from "./modules/sms/sms.adapter.js";
 import { checkOpenAiStatus, getVoiceProviderStatus, synthesizeSpeech, transcribeAudioBase64 } from "./modules/voice/openai-audio.service.js";
 import { finishVoiceSession, getVoiceRuntimeConfig, originateCustomerAsteriskCall, processVoiceTurn, runFailedOutboundFollowUp, startVoiceSession } from "./modules/voice/voice-orchestrator.service.js";
+import { LISTEN_HEADER, subscribe as subscribeListen } from "./modules/voice/live-listen.js";
 import { whatsappAdapter } from "./modules/whatsapp/whatsapp.adapter.js";
 import { CallStatus, WhatsappTemplate } from "./shared/domain/enums.js";
 import { HttpError } from "./shared/errors/http-error.js";
@@ -1387,6 +1389,81 @@ export async function buildApp() {
     return reply.header("content-type", "audio/wav").header("cache-control", "no-store").send(wav);
   });
   // --- fin grupo /scripts ---
+
+  // --- Grupo de rutas /callcenter: campana bulk + puenteo, para el dashboard de supervision (QA) ---
+  app.post("/callcenter/campaigns", async (request) => {
+    const body = z.object({
+      phones: z.array(z.string()).min(1),
+      operatorNumber: z.string().trim().optional(),
+      name: z.string().trim().optional()
+    }).parse(request.body);
+    const { createCampaign } = await import("./modules/callcenter/callcenter.service.js");
+    return createCampaign(body);
+  });
+
+  app.get("/callcenter/campaigns/:id", async (request) => {
+    const { id } = z.object({ id: z.string().min(1) }).parse(request.params);
+    const { getCampaign } = await import("./modules/callcenter/callcenter.service.js");
+    const campaign = getCampaign(id);
+    if (!campaign) throw new HttpError(404, "Campana no encontrada");
+    return campaign;
+  });
+
+  app.post("/callcenter/test-bridge", async (request) => {
+    const body = z.object({
+      phone: z.string().trim().min(3),
+      operatorNumber: z.string().trim().optional()
+    }).parse(request.body);
+    const { bridgeSingle } = await import("./modules/callcenter/callcenter.service.js");
+    return bridgeSingle(body);
+  });
+  // --- fin grupo /callcenter ---
+
+  // --- WebSocket de escucha de supervision en vivo (QA, brief §12.3) ---
+  // Se engancha al http.Server subyacente (app.server) via el evento `upgrade`.
+  // Usamos ws con noServer para no depender de @fastify/websocket. El WSS se
+  // cierra en el hook onClose para no colgar los tests de integracion (que hacen
+  // buildApp()+app.close() repetidamente).
+  const listenWss = new WebSocketServer({ noServer: true });
+  const listenPathRegex = /^\/voice\/listen\/([^/]+)$/;
+
+  app.server.on("upgrade", (req, socket, head) => {
+    const path = (req.url ?? "").split("?")[0];
+    const match = listenPathRegex.exec(path);
+    if (!match) {
+      socket.destroy();
+      return;
+    }
+    const sessionId = decodeURIComponent(match[1]);
+    listenWss.handleUpgrade(req, socket, head, (ws) => {
+      // Primer mensaje del contrato: header JSON con el formato del stream binario.
+      try {
+        ws.send(JSON.stringify(LISTEN_HEADER));
+      } catch {
+        try { ws.close(); } catch { /* noop */ }
+        return;
+      }
+      const unsubscribe = subscribeListen(
+        sessionId,
+        (chunk) => {
+          if (ws.readyState === ws.OPEN) ws.send(chunk, { binary: true });
+        },
+        () => {
+          try { ws.close(); } catch { /* noop */ }
+        }
+      );
+      ws.on("close", () => unsubscribe());
+      ws.on("error", () => unsubscribe());
+    });
+  });
+
+  app.addHook("onClose", async () => {
+    for (const client of listenWss.clients) {
+      try { client.terminate(); } catch { /* noop */ }
+    }
+    await new Promise<void>((resolve) => listenWss.close(() => resolve()));
+  });
+  // --- fin WebSocket de escucha ---
 
   app.get("/health", async () => ({ status: "ok" }));
   app.get("/ready", async () => {

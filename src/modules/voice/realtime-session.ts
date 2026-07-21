@@ -23,6 +23,7 @@ import {
   realtimeToolDefinitions
 } from "./realtime-tools.js";
 import { finishVoiceSession, runFailedOutboundFollowUp } from "./voice-orchestrator.service.js";
+import { closeSession as closeListenSession, tapInbound, tapOutbound } from "./live-listen.js";
 import { SessionRecorder } from "./voice-recording.js";
 import { RealtimeFlowRouter, buildFlowSessionConfig, createRealtimeFlowRouter, isFlowMode } from "./realtime-router.js";
 
@@ -279,7 +280,11 @@ export class RealtimeCallSession {
     // Solo las sesiones adjuntadas a una llamada real graban: las preparadas
     // sin attach se descartan sin dejar archivos.
     this.recorder = new SessionRecorder(this.sessionId);
-    this.player = new PacedPlayer(socket, (slin) => this.recorder?.writeOutbound(slin));
+    this.player = new PacedPlayer(socket, (slin) => {
+      this.recorder?.writeOutbound(slin);
+      // Escucha de supervision (QA): pista saliente (lo que oye el cliente).
+      tapOutbound(this.sessionId, slin);
+    });
     this.attached = true;
     this.log.info({
       gateMode: this.gateMode,
@@ -314,6 +319,9 @@ export class RealtimeCallSession {
   }
 
   pushCallerAudio(slin: Buffer) {
+    // Escucha de supervision (QA): pista entrante integra, ANTES del gate y del
+    // guard del WS de OpenAI, para que el supervisor oiga todo el audio del cliente.
+    tapInbound(this.sessionId, slin);
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     this.recorder?.writeInboundRaw(slin);
     if (this.gateMode === "feed") {
@@ -714,6 +722,8 @@ export class RealtimeCallSession {
         // noop
       }
     }
+    // Cierra la escucha de supervision: el WS del supervisor se cierra al terminar la sesion.
+    closeListenSession(this.sessionId);
     await finishVoiceSession(this.sessionId, "COMPLETED").catch(() => undefined);
     this.onClose();
   }

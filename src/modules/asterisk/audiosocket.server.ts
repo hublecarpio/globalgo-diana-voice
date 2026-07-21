@@ -12,6 +12,7 @@ import { synthesizeSpeech, transcribePcm16leBase64 } from "../voice/openai-audio
 import { smoothPcm16 } from "../voice/audio-processing.js";
 import { RealtimeCallSession, takePreparedRealtimeSession } from "../voice/realtime-session.js";
 import { notifyBulkSessionAttached } from "../voice/bulk-dialer.js";
+import { closeSession as closeListenSession, tapInbound } from "../voice/live-listen.js";
 import { redirectSessionToOperator } from "./ami.client.js";
 
 type AudioSocketState = {
@@ -215,6 +216,9 @@ function processAudioFrame(socket: net.Socket, state: ConnectionState, payload: 
     state.realtime.pushCallerAudio(Buffer.from(payload));
     return;
   }
+  // Escucha de supervision (QA) en el camino legacy: tap de la pista entrante.
+  // La pista saliente legacy (voz de DIANA) no pasa por aqui; ver limitaciones.
+  tapInbound(state.sessionId, payload);
   if (state.greetingInFlight) return;
   const energy = frameEnergy(payload);
   const isSpeech = energy > 450;
@@ -376,6 +380,8 @@ export async function startAudioSocketServer() {
     });
 
     socket.on("close", () => {
+      // Cierra la escucha de supervision (idempotente; el camino realtime tambien la cierra en end()).
+      closeListenSession(state.sessionId);
       if (state.keepAlive) clearInterval(state.keepAlive);
       if (state.realtime) state.realtime.end("socket_close").catch((error) => logger.error({ error }, "Realtime close finish failed"));
       else if (!state.finished) {

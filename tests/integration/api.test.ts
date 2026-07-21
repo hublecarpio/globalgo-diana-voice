@@ -844,3 +844,80 @@ describe("scripts API", () => {
     await app.close();
   });
 });
+
+describe("call center live listen WS", () => {
+  beforeEach(resetPrismaMock);
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("resuelve numeros no registrados como FAILED via /callcenter/campaigns", async () => {
+    const app = await makeApp();
+    prismaMock.customer.findFirst.mockResolvedValue(null);
+
+    const created = await app.inject({
+      method: "POST",
+      url: "/callcenter/campaigns",
+      payload: { phones: ["51999000111"], name: "QA" }
+    });
+    expect(created.statusCode).toBe(200);
+    const { id } = created.json();
+    expect(id).toBeTypeOf("string");
+
+    const status = await app.inject({ method: "GET", url: `/callcenter/campaigns/${id}` });
+    expect(status.statusCode).toBe(200);
+    expect(status.json().items).toEqual([expect.objectContaining({ phone: "51999000111", status: "FAILED" })]);
+
+    const missing = await app.inject({ method: "GET", url: "/callcenter/campaigns/no-existe" });
+    expect(missing.statusCode).toBe(404);
+    await app.close();
+  });
+
+  it("envia el header JSON del contrato y cierra el WS al terminar la sesion", async () => {
+    const WebSocket = (await import("ws")).default;
+    const { tapInbound, tapOutbound, closeSession } = await import("../../src/modules/voice/live-listen.js");
+    const app = await makeApp();
+    await app.listen({ port: 0, host: "127.0.0.1" });
+    const address = app.server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    const sessionId = "sess-ws-1";
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/voice/listen/${sessionId}`);
+    let pump: NodeJS.Timeout | undefined;
+    try {
+      const header = await new Promise<any>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error("sin header WS")), 5000);
+        ws.on("message", (data, isBinary) => {
+          if (isBinary) return;
+          clearTimeout(timeout);
+          resolve(JSON.parse(data.toString()));
+        });
+        ws.on("error", reject);
+      });
+      expect(header).toEqual({ sampleRate: 8000, channels: 1, format: "pcm16" });
+
+      const frame = Buffer.alloc(2);
+      frame.writeInt16LE(1000, 0);
+      const gotBinary = new Promise<Buffer>((resolve) => {
+        ws.on("message", (data, isBinary) => {
+          if (isBinary) resolve(data as Buffer);
+        });
+      });
+      pump = setInterval(() => {
+        tapInbound(sessionId, frame);
+        tapOutbound(sessionId, frame);
+      }, 20);
+      const binary = await gotBinary;
+      clearInterval(pump);
+      pump = undefined;
+      expect(binary.length).toBeGreaterThan(0);
+
+      const closed = new Promise<void>((resolve) => ws.on("close", () => resolve()));
+      closeSession(sessionId);
+      await closed;
+    } finally {
+      if (pump) clearInterval(pump);
+      try { ws.terminate(); } catch { /* noop */ }
+      await app.close();
+    }
+  }, 15000);
+});
