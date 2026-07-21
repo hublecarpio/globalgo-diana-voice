@@ -1,0 +1,290 @@
+import { describe, expect, it } from "vitest";
+import { buildRetellPrompt } from "../../src/modules/conversation/prompt.factory.js";
+import { getStageStrategy } from "../../src/modules/conversation/stage.strategy.js";
+import { buildRealtimeGreetingInstructions, buildRealtimeInstructions } from "../../src/modules/voice/realtime-tools.js";
+
+const baseCustomer = {
+  id: "customer-1",
+  dni: "70123456",
+  fullName: "Maria Cliente",
+  birthDate: "1990-01-15",
+  phonePrimary: "999999999",
+  phoneWhatsapp: "999999999",
+  vehicleModel: "Toyota Yaris",
+  currentOverdueInstallments: 1,
+  weeklyInstallmentAmount: "250.00",
+  totalOverdueAmount: "250.00",
+  delinquencyStage: 1,
+  lastPaymentDate: null,
+  brokenPromisesCount: 0,
+  trustVoteUsed: false,
+  doNotCall: false,
+  askedIfRobot: false
+};
+
+function makeSession(customerOverrides: Record<string, unknown> = {}, metadata: Record<string, unknown> = {}) {
+  return {
+    customer: { ...baseCustomer, calls: [], promises: [], ...customerOverrides },
+    metadata,
+    call: null
+  };
+}
+
+const ROBOT_ANSWER = "Soy Diana de Global Go; te puedo ayudar con esta gestion, y si prefieres te paso con una persona del equipo";
+
+describe("stage strategy", () => {
+  it.each([
+    [1, false],
+    [2, false],
+    [3, true],
+    [4, true]
+  ])("returns human escalation rule for stage %s", (stage, mustEscalate) => {
+    const strategy = getStageStrategy({ fullName: "Maria Cliente", delinquencyStage: stage });
+    expect(strategy.mustEscalateHuman).toBe(mustEscalate);
+    expect(strategy.opener).toContain("Global Go");
+    expect(strategy.identityPrompt).toContain("fecha de nacimiento");
+  });
+});
+
+describe("buildRetellPrompt (legacy pipeline)", () => {
+  it("contains the mandatory eight-step call flow and custom functions", () => {
+    const prompt = buildRetellPrompt(baseCustomer, { creditProgressPercent: 20 });
+    expect(prompt).toContain("Flujo obligatorio de 8 pasos");
+    expect(prompt).toContain("Validar identidad pidiendo solo la fecha de nacimiento");
+    expect(prompt).toContain("send_payment_link");
+    expect(prompt).toContain("update_whatsapp_phone");
+    expect(prompt).toContain("Primeras cuotas");
+  });
+
+  it.each([
+    [1, "quería revisar contigo personalmente", "¿Sabes cómo realizar el pago de tu cuota?"],
+    [2, "esto no puede esperar", "te voy a hablar de corazón"],
+    [3, "tomar una decisión sobre tu vehículo", "Podemos refinanciar tu cronograma"],
+    [4, "darte una última oportunidad", "prefieres que vaya a tu casa"]
+  ])("contains the document dialogue for stage %s", (stage, opener, requiredDialogue) => {
+    const prompt = buildRetellPrompt({
+      ...baseCustomer,
+      delinquencyStage: stage,
+      currentOverdueInstallments: stage === 1 ? 1 : stage === 2 ? 3 : stage === 3 ? 6 : 9
+    });
+    expect(prompt).toContain(opener);
+    expect(prompt).toContain(requiredDialogue);
+  });
+
+  it("contains all six objection routes and free-conversation continuity rules", () => {
+    const prompt = buildRetellPrompt(baseCustomer);
+    expect(prompt).toContain("1. MENSUAL O QUINCENAL");
+    expect(prompt).toContain("2. YA PAGUE");
+    expect(prompt).toContain("3. SIN TRABAJO, ENFERMEDAD O EMERGENCIA");
+    expect(prompt).toContain("4. PREGUNTA SI ES ROBOT O PIDE PERSONA");
+    expect(prompt).toContain("5. ESTOY OCUPADO");
+    expect(prompt).toContain("6. NO ME LLAMEN MAS");
+    expect(prompt).toContain("no vuelvas al saludo");
+    expect(prompt).toContain("una sola pregunta aclaratoria");
+  });
+
+  it("uses mid-credit and final-credit emotional variants", () => {
+    expect(buildRetellPrompt(baseCustomer, { creditProgressPercent: 50 })).toContain("Mitad del cronograma");
+    expect(buildRetellPrompt(baseCustomer, { creditProgressPercent: 90 })).toContain("Ultimas cuotas");
+  });
+
+  it("keeps legal and business guardrails explicit", () => {
+    const prompt = buildRetellPrompt({ ...baseCustomer, delinquencyStage: 4, currentOverdueInstallments: 9 });
+    expect(prompt).toContain("Nunca menciones deuda");
+    expect(prompt).toContain("No ofrezcas descuentos");
+    expect(prompt).toContain("no lo ejecutes automaticamente");
+    expect(prompt).toContain("debe derivarse a humano");
+  });
+});
+
+describe("realtime DOCUMENT_STRICT invariants (a-q)", () => {
+  const strictPrompt = buildRealtimeInstructions(makeSession({ currentOverdueInstallments: 3, delinquencyStage: 2 }));
+  const stage3Prompt = buildRealtimeInstructions(makeSession({ currentOverdueInstallments: 6, totalOverdueAmount: "1710.00", delinquencyStage: 3 }));
+  const stage4Prompt = buildRealtimeInstructions(makeSession({ currentOverdueInstallments: 9, totalOverdueAmount: "2565.00", delinquencyStage: 4 }));
+
+  it("a: requires birth date after the hook and before revealing anything financial", () => {
+    expect(strictPrompt).toContain("fecha de nacimiento despues del gancho y ANTES de revelar cuotas, montos, mora, vehiculo o consecuencias");
+    expect(strictPrompt).toContain("Si el cliente dice 'si', 'soy yo', 'dime' o 'habla', pide la fecha de nacimiento; no saltes a cobranza");
+    expect(strictPrompt).toContain("Hasta que la fecha de nacimiento coincida, no reveles cuotas, montos, mora, vehiculo ni consecuencias");
+  });
+
+  it("b: closes cordially on mismatched birth date without revealing financial data", () => {
+    expect(strictPrompt).toContain("datos cruzados");
+    expect(strictPrompt).toContain("NO reveles informacion financiera");
+  });
+
+  it("c: reveals nothing to third parties, deniers or on doubt", () => {
+    expect(strictPrompt).toContain("Si habla un tercero, la persona niega ser titular o hay duda real, no reveles deuda, cuotas, montos, vehiculo ni el motivo de la llamada");
+  });
+
+  it("d: always speaks in installments, never capital, interest or balances", () => {
+    expect(strictPrompt).toContain("Habla siempre en cuotas; nunca en capital, intereses ni saldos");
+  });
+
+  it("e: never offers discounts, forgiveness or frequency changes", () => {
+    expect(strictPrompt).toContain("No ofrezcas descuentos, condonaciones ni cambio de la frecuencia semanal de pago");
+  });
+
+  it("f: never confirms payments without proof; Yape/Plin/transfer/teller require WhatsApp proof", () => {
+    expect(strictPrompt).toContain("No confirmes ningun pago sin comprobante");
+    expect(strictPrompt).toContain("Yape, Plin, transferencia o ventanilla exigen comprobante por WhatsApp");
+  });
+
+  it("g: answers the robot question with the exact phrase and never claims to be human", () => {
+    expect(strictPrompt).toContain(`responde exactamente: '${ROBOT_ANSWER}'`);
+    expect(strictPrompt).toContain("Nunca afirmes ser humana");
+    expect(strictPrompt).toContain("no digas bot, robot, IA, automatizada ni asistente de voz por iniciativa propia");
+  });
+
+  it("h: do-not-call requests trigger mark_do_not_call and a clean close", () => {
+    expect(strictPrompt).toContain("usa mark_do_not_call y cierra sin discutir");
+  });
+
+  it("i: illness or unemployment gets empathy and human escalation, no payment pressure", () => {
+    expect(strictPrompt).toContain("enfermedad o desempleo");
+    expect(strictPrompt).toContain("usa escalate_human y no insistas en el pago");
+  });
+
+  it("j: hostility ends the call with respect", () => {
+    expect(strictPrompt).toContain("Si se pone hostil, cierra la llamada con respeto");
+  });
+
+  it("k: stage 3 never approves refinancing alone and coordinates with the boss", () => {
+    expect(stage3Prompt).toContain("Guion del tramo 3");
+    expect(stage3Prompt).toContain("DIANA no aprueba refinanciamiento sola");
+    expect(stage3Prompt).toContain("en su casa, en la oficina o por telefono");
+    expect(stage3Prompt).toContain("cuantas cuotas puede pagar hoy");
+  });
+
+  it("l: stage 4 coordinates the boss today/tomorrow, no notarial letter, no threats, no simple-payment relapse, payment counts as progress", () => {
+    expect(stage4Prompt).toContain("Guion del tramo 4");
+    expect(stage4Prompt).toContain("hoy o manana");
+    expect(stage4Prompt).toContain("NO leas la carta notarial, NO amenaces");
+    expect(stage4Prompt).toContain("NO vuelvas al speech de pago simple");
+    expect(stage4Prompt).toContain("acepta el pago como avance");
+    expect(stage4Prompt).toContain("mi jefe te llame hoy, que vaya a tu casa, o que vengas a oficina");
+  });
+
+  it("m: stage 2 trust vote is offered once only when >=2 broken promises and unused", () => {
+    const available = buildRealtimeInstructions(makeSession({
+      currentOverdueInstallments: 3,
+      delinquencyStage: 2,
+      brokenPromisesCount: 2,
+      trustVoteUsed: false
+    }));
+    expect(available).toContain("Voto de confianza DISPONIBLE");
+    expect(available).toContain("UNA sola vez");
+
+    const spent = buildRealtimeInstructions(makeSession({
+      currentOverdueInstallments: 3,
+      delinquencyStage: 2,
+      brokenPromisesCount: 2,
+      trustVoteUsed: true
+    }));
+    expect(spent).toContain("Voto de confianza NO disponible");
+    expect(spent).not.toContain("Voto de confianza DISPONIBLE");
+  });
+
+  it("n: voicemail uses the fixed no-debt script and finalizar_llamada", () => {
+    expect(strictPrompt).toContain("Buzon de voz o contestadora");
+    expect(strictPrompt).toContain("Si detectas buzon, no menciones deuda, cuotas ni monto");
+    expect(strictPrompt).toContain("Hola, soy Diana de Global Go. Te llamamos para ayudarte con una gestion pendiente. Por favor revisa tu WhatsApp o comunicate con nosotros para coordinar. Gracias.");
+    expect(strictPrompt).toContain("Despues usa finalizar_llamada");
+  });
+
+  it("o: 5-second silence check and retry close on persistent silence", () => {
+    expect(strictPrompt).toContain("silencio por 5 segundos, pregunta si sigue ahi");
+    expect(strictPrompt).toContain("cierra y programa reintento");
+  });
+
+  it("p: always closes with a concrete action", () => {
+    expect(strictPrompt).toContain("Cierra siempre con una accion concreta: pago hecho, promesa registrada o derivacion");
+  });
+
+  it("q: uses previous history instead of faking a first contact", () => {
+    expect(strictPrompt).toContain("no finjas que es el primer contacto si hubo llamadas o promesas anteriores");
+  });
+
+  it("keeps the literal identity prompt of the stage and drops the legacy monolith", () => {
+    expect(strictPrompt).toContain("Validacion de identidad LITERAL");
+    expect(strictPrompt).toContain(getStageStrategy({ fullName: "Maria Cliente", delinquencyStage: 2, currentOverdueInstallments: 3 }).identityPrompt);
+    expect(strictPrompt).not.toContain("Flujo obligatorio de 8 pasos");
+    expect(strictPrompt).not.toContain("GANCHO LITERAL");
+  });
+
+  it("presents stage scripts as reference examples instead of forced recitation", () => {
+    expect(strictPrompt).toContain("Ejemplo de referencia, dilo con tus palabras sin cambiar hechos, montos ni compromisos");
+    expect(strictPrompt).not.toContain("di literalmente la situacion del tramo");
+  });
+
+  it("masks tool latency with a spoken micro-confirmation", () => {
+    expect(strictPrompt).toContain("dame un segundito, lo registro");
+    expect(strictPrompt).toContain("validate_identity");
+  });
+});
+
+describe("realtime speech modes", () => {
+  it("includes customer data and history in the strict prompt", () => {
+    const session = makeSession({
+      currentOverdueInstallments: 3,
+      totalOverdueAmount: "750.00",
+      delinquencyStage: 2,
+      calls: [{ summary: "Prometio pagar el viernes", callResult: "PROMISE", createdAt: new Date() }],
+      promises: [{ amount: "250", promisedDate: new Date("2026-06-21"), status: "PENDIENTE", createdAt: new Date() }]
+    });
+    const prompt = buildRealtimeInstructions(session);
+    expect(prompt).toContain("tres cuotas");
+    expect(prompt).toContain("Prometio pagar el viernes");
+    expect(prompt).toContain("PENDIENTE: S/ 250");
+  });
+
+  it("uses the literal document hook and identity prompt in the strict greeting", () => {
+    const session = makeSession({ currentOverdueInstallments: 3, delinquencyStage: 2 });
+    const greeting = buildRealtimeGreetingInstructions(session);
+    const strategy = getStageStrategy({ fullName: "Maria Cliente", delinquencyStage: 2, currentOverdueInstallments: 3 });
+    expect(greeting).toContain(strategy.opener);
+    expect(greeting).toContain(strategy.identityPrompt);
+    expect(greeting).toContain("No menciones cuotas, monto, deuda ni mora antes de validar la fecha de nacimiento");
+  });
+
+  it("uses a Spanish spoken name and the non-technical robot answer for Iam", () => {
+    const session = makeSession({
+      fullName: "Iam Carpio",
+      currentOverdueInstallments: 4,
+      totalOverdueAmount: "1140.00",
+      delinquencyStage: 2
+    });
+    const greeting = buildRealtimeGreetingInstructions(session);
+    const prompt = buildRealtimeInstructions(session);
+    expect(greeting).toContain("señor Carpio");
+    expect(prompt).toContain("Iam NO se lee como 'aiam'");
+    expect(prompt).toContain(ROBOT_ANSWER);
+  });
+
+  it("keeps the name-only demo flow isolated to explicit demo campaigns", () => {
+    const session = makeSession({}, { speechMode: "NAME_ONLY_DEMO" });
+    const prompt = buildRealtimeInstructions(session);
+    const greeting = buildRealtimeGreetingInstructions(session);
+    expect(greeting).toContain("Hola Maria?");
+    expect(greeting).toContain("No pidas fecha de nacimiento");
+    expect(greeting).toContain("No digas Soy Diana ni Global Go en el saludo inicial");
+    expect(prompt).toContain("PROHIBIDO pedir fecha de nacimiento en esta demo");
+    expect(prompt).toContain("'Hola Maria?'");
+  });
+
+  it("demo mode only introduces Diana after an affirmative answer and shields third parties", () => {
+    const prompt = buildRealtimeInstructions(makeSession({}, { speechMode: "NAME_ONLY_DEMO" }));
+    expect(prompt).toContain("SOLO despues de que responda que si");
+    expect(prompt).toContain("Si contesta otra persona, niega ser el cliente o hay duda razonable de identidad, no reveles informacion financiera");
+    expect(prompt).toContain("pregunta por el titular o un mejor horario");
+  });
+
+  it("demo mode still keeps the shared business guardrails", () => {
+    const prompt = buildRealtimeInstructions(makeSession({}, { speechMode: "NAME_ONLY_DEMO" }));
+    expect(prompt).toContain("No ofrezcas descuentos, condonaciones ni cambio de la frecuencia semanal de pago");
+    expect(prompt).toContain("Yape, Plin, transferencia o ventanilla exigen comprobante por WhatsApp");
+    expect(prompt).toContain(ROBOT_ANSWER);
+    expect(prompt).toContain("usa mark_do_not_call y cierra sin discutir");
+    expect(prompt).toContain("Cierra siempre con una accion concreta");
+  });
+});

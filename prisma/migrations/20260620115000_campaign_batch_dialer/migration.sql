@@ -1,0 +1,6 @@
+ALTER TABLE "campaigns"
+ADD COLUMN "concurrency_limit" INTEGER NOT NULL DEFAULT 3,
+ADD COLUMN "speech_mode" TEXT NOT NULL DEFAULT 'DOCUMENT_STRICT';
+
+ALTER TABLE "campaigns"
+ALTER COLUMN "max_attempts_per_day" SET DEFAULT 3;

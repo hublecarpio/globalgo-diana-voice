@@ -1,0 +1,676 @@
+import bcrypt from "bcryptjs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const prismaMock = vi.hoisted(() => {
+  const delegate = () => ({
+    findUnique: vi.fn(),
+    findFirst: vi.fn(),
+    findMany: vi.fn(),
+    create: vi.fn(),
+    createMany: vi.fn(),
+    update: vi.fn(),
+    upsert: vi.fn(),
+    count: vi.fn(),
+    aggregate: vi.fn(),
+    groupBy: vi.fn(),
+    deleteMany: vi.fn()
+  });
+
+  return {
+    $queryRaw: vi.fn(),
+    $transaction: vi.fn(),
+    user: delegate(),
+    rolePermission: delegate(),
+    customer: delegate(),
+    telephonyAccount: delegate(),
+    providerConfig: delegate(),
+    voiceSession: delegate(),
+    voiceTurn: delegate(),
+    campaign: delegate(),
+    campaignCustomer: delegate(),
+    call: delegate(),
+    callEvent: delegate(),
+    callTurn: delegate(),
+    paymentPromise: delegate(),
+    paymentClaim: delegate(),
+    whatsappMessage: delegate(),
+    humanEscalation: delegate(),
+    qualityReview: delegate(),
+    systemLog: delegate(),
+    outboxEvent: delegate(),
+    holiday: delegate()
+  };
+});
+
+vi.mock("../../src/config/database.js", () => ({ prisma: prismaMock }));
+
+const portfolioMock = vi.hoisted(() => ({ query: vi.fn() }));
+vi.mock("../../src/modules/portfolio/external-portfolio.service.js", () => ({ queryExternalPortfolio: portfolioMock.query }));
+
+const customerId = "11111111-1111-4111-8111-111111111111";
+const callId = "22222222-2222-4222-8222-222222222222";
+const campaignId = "33333333-3333-4333-8333-333333333333";
+
+function resetPrismaMock() {
+  for (const value of Object.values(prismaMock)) {
+    if (typeof value === "function" && "mockReset" in value) {
+      value.mockReset();
+      continue;
+    }
+    if (value && typeof value === "object") {
+      for (const fn of Object.values(value)) {
+        if (typeof fn === "function" && "mockReset" in fn) fn.mockReset();
+      }
+    }
+  }
+
+  prismaMock.$queryRaw.mockResolvedValue([{ "?column?": 1 }]);
+  prismaMock.$transaction.mockImplementation((ops: Array<Promise<unknown>>) => Promise.all(ops));
+  prismaMock.systemLog.create.mockResolvedValue({ id: "log-1" });
+  prismaMock.rolePermission.findMany.mockResolvedValue([]);
+  prismaMock.telephonyAccount.findMany.mockResolvedValue([]);
+  prismaMock.telephonyAccount.findFirst.mockResolvedValue({ id: "tel-1", alias: "GINA2", accountNumber: "51904341408", sipUri: "ia.conecta-bit.com", active: true });
+  prismaMock.providerConfig.findMany.mockResolvedValue([]);
+  prismaMock.voiceSession.findMany.mockResolvedValue([]);
+  prismaMock.call.aggregate.mockResolvedValue({ _avg: { durationSeconds: 0 }, _sum: { livePaymentAmount: 0 }, _count: 0 });
+  prismaMock.paymentPromise.aggregate.mockResolvedValue({ _sum: { amount: 0 } });
+  prismaMock.outboxEvent.aggregate.mockResolvedValue({ _sum: { retries: 0 } });
+  prismaMock.qualityReview.aggregate.mockResolvedValue({ _avg: { score: 0 } });
+  prismaMock.qualityReview.count.mockResolvedValue(0);
+  portfolioMock.query.mockResolvedValue({
+    items: [],
+    pagination: { page: 1, pageSize: 50, totalItems: 0, totalPages: 1 },
+    summary: { sourceRecords: 0, filteredRecords: 0, totalDebt: 0, averageDebt: 0, averageOverdueInstallments: 0, withAlternativePhones: 0, byStage: [] },
+    source: { provider: "n8n", generatedAt: null, fetchedAt: new Date(0).toISOString(), cached: false, filters: { min: 8, max: 100 } }
+  });
+}
+
+async function makeApp() {
+  const { buildApp } = await import("../../src/app.js");
+  const app = await buildApp();
+  return app;
+}
+
+describe("DIANA API", () => {
+  beforeEach(resetPrismaMock);
+
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("logs in with JWT and rejects wrong passwords", async () => {
+    const app = await makeApp();
+    const passwordHash = await bcrypt.hash("secret", 4);
+    prismaMock.user.findUnique.mockResolvedValue({
+      id: "user-1",
+      name: "Admin",
+      email: "admin@globalgo.local",
+      role: "ADMIN",
+      active: true,
+      passwordHash
+    });
+
+    const ok = await app.inject({ method: "POST", url: "/auth/login", payload: { email: "admin@globalgo.local", password: "secret" } });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json().token).toBeTypeOf("string");
+
+    const bad = await app.inject({ method: "POST", url: "/auth/login", payload: { email: "admin@globalgo.local", password: "bad" } });
+    expect(bad.statusCode).toBe(401);
+    await app.close();
+  }, 20_000);
+
+  it("validates and forwards portfolio filters to the n8n adapter", async () => {
+    const app = await makeApp();
+    const response = await app.inject({
+      method: "GET",
+      url: "/portfolio/external?min=8&max=100&page=2&pageSize=50&stage=4&search=abc&refresh=true"
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(portfolioMock.query).toHaveBeenCalledWith({
+      min: 8,
+      max: 100,
+      page: 2,
+      pageSize: 50,
+      stage: 4,
+      search: "abc",
+      refresh: true
+    });
+    await app.close();
+  });
+
+  it("imports customers with normalized collection fields", async () => {
+    const app = await makeApp();
+    prismaMock.customer.create.mockImplementation(({ data }) => Promise.resolve({ id: customerId, ...data }));
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/customers/import",
+      payload: {
+        customers: [
+          {
+            dni: "70123456",
+            full_name: "Maria Cliente",
+            birth_date: "1990-01-15",
+            phone_primary: "999999999",
+            weekly_installment_amount: "250.00",
+            total_overdue_amount: "750.00",
+            delinquency_stage: 2,
+            current_overdue_installments: 3
+          }
+        ]
+      }
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ imported: 1 });
+    expect(prismaMock.customer.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ dni: "70123456", delinquencyStage: 2 })
+    }));
+    await app.close();
+  }, 10_000);
+
+  it("registers an individual delinquent customer with validated collection data", async () => {
+    const app = await makeApp();
+    prismaMock.customer.create.mockImplementation(({ data }) => Promise.resolve({ id: customerId, ...data }));
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/customers",
+      payload: {
+        dni: "70123456",
+        fullName: "Maria Cliente Nueva",
+        birthDate: "1990-01-15",
+        phonePrimary: "999999999",
+        vehicleModel: "Toyota Yaris",
+        currentOverdueInstallments: 3,
+        weeklyInstallmentAmount: 250,
+        delinquencyStage: 2
+      }
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual(expect.objectContaining({
+      id: customerId,
+      dni: "70123456",
+      fullName: "Maria Cliente Nueva",
+      phoneWhatsapp: "999999999",
+      totalOverdueAmount: "750"
+    }));
+    expect(prismaMock.customer.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        currentOverdueInstallments: 3,
+        weeklyInstallmentAmount: "250",
+        totalOverdueAmount: "750",
+        delinquencyStage: 2,
+        nextAction: "LLAMAR"
+      })
+    }));
+    expect(prismaMock.systemLog.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ action: "CUSTOMER_CREATED", customerId })
+    }));
+    await app.close();
+  }, 10_000);
+
+  it("starts outbound calls only for customers allowed to receive bot calls", async () => {
+    const app = await makeApp();
+    prismaMock.customer.findUnique.mockResolvedValueOnce({
+      id: customerId,
+      dni: "70123456",
+      fullName: "Maria Cliente",
+      birthDate: new Date("1990-01-15"),
+      phonePrimary: "999999999",
+      phoneWhatsapp: "999999999",
+      vehicleModel: "Toyota",
+      currentOverdueInstallments: 1,
+      weeklyInstallmentAmount: { toString: () => "250.00" },
+      totalOverdueAmount: { toString: () => "250.00" },
+      delinquencyStage: 1,
+      lastPaymentDate: null,
+      brokenPromisesCount: 0,
+      trustVoteUsed: false,
+      doNotCall: false,
+      askedIfRobot: false
+    });
+    prismaMock.call.create.mockResolvedValue({ id: callId, customerId, status: "QUEUED" });
+
+    const ok = await app.inject({ method: "POST", url: "/calls/outbound", payload: { customerId, campaignId } });
+    expect(ok.statusCode).toBe(200);
+    expect(prismaMock.call.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ customerId, campaignId, status: "QUEUED" })
+    }));
+
+    prismaMock.customer.findUnique.mockResolvedValueOnce({ id: customerId, doNotCall: true, askedIfRobot: false });
+    const blocked = await app.inject({ method: "POST", url: "/calls/outbound", payload: { customerId } });
+    expect(blocked.statusCode).toBe(409);
+    await app.close();
+  });
+
+  it("processes Retell webhooks idempotently and updates call analysis", async () => {
+    const app = await makeApp();
+    prismaMock.callEvent.findUnique.mockResolvedValueOnce(null);
+    prismaMock.call.findUnique.mockResolvedValueOnce({
+      id: callId,
+      status: "IN_PROGRESS",
+      transcript: null,
+      recordingUrl: null,
+      summary: null,
+      detectedIntent: null,
+      detectedProfile: null,
+      callResult: null
+    });
+    prismaMock.callEvent.create.mockResolvedValue({ id: "event-1" });
+    prismaMock.call.update.mockResolvedValue({ id: callId, status: "COMPLETED" });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/webhooks/retell",
+      payload: {
+        event_id: "retell-event-1",
+        event: "call_ended",
+        call_id: "retell-call-1",
+        status: "COMPLETED",
+        transcript: "texto",
+        recording_url: "https://audio.example/1",
+        summary: "resumen",
+        analysis: { intent: "PROMETE_PAGAR", profile: "NEGOCIADOR", result: "PAYMENT_PROMISE" }
+      }
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ processed: true, eventId: "event-1" });
+    expect(prismaMock.call.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: callId },
+      data: expect.objectContaining({ detectedIntent: "PROMETE_PAGAR", callResult: "PAYMENT_PROMISE" })
+    }));
+
+    prismaMock.callEvent.findUnique.mockResolvedValueOnce({ id: "event-1" });
+    const duplicate = await app.inject({ method: "POST", url: "/webhooks/retell", payload: { event_id: "retell-event-1" } });
+    expect(duplicate.json()).toEqual({ duplicate: true, eventId: "event-1" });
+    await app.close();
+  });
+
+  it("creates filtered campaign lists and exposes the dialer queue", async () => {
+    const app = await makeApp();
+    const customer = {
+      id: customerId,
+      dni: "70123456",
+      fullName: "Maria Cliente",
+      phonePrimary: "999999999",
+      phoneWhatsapp: "999999999",
+      currentOverdueInstallments: 2,
+      weeklyInstallmentAmount: "250.00",
+      totalOverdueAmount: "500.00",
+      delinquencyStage: 1,
+      doNotCall: false,
+      askedIfRobot: false,
+      collectionStatus: "EN_MORA",
+      createdAt: new Date("2026-06-18T00:00:00Z")
+    };
+    const campaign = {
+      id: campaignId,
+      name: "Lista tramo 1",
+      description: "Lista filtrada",
+      stageFilter: 1,
+      status: "ACTIVA",
+      allowedStartTime: "08:00",
+      allowedEndTime: "21:00",
+      maxAttemptsPerDay: 3,
+      maxAttemptsPerWeek: 3,
+      concurrencyLimit: 3,
+      speechMode: "DOCUMENT_STRICT"
+    };
+    const queueRow = {
+      id: "44444444-4444-4444-8444-444444444444",
+      campaignId,
+      customerId,
+      status: "PENDIENTE",
+      attemptsCount: 0,
+      attemptsThisWeek: 0,
+      nextAttemptAt: new Date("2026-06-18T14:00:00Z"),
+      customer,
+      campaign
+    };
+
+    prismaMock.customer.findMany.mockResolvedValue([customer]);
+    prismaMock.campaign.create.mockImplementation(({ data }) => Promise.resolve({
+      ...campaign,
+      ...data,
+      customers: data.customers.create.map((row: any) => ({ ...row, customer })),
+      _count: { customers: 1, calls: 0 }
+    }));
+    prismaMock.campaignCustomer.findMany.mockResolvedValue([queueRow]);
+    prismaMock.campaignCustomer.groupBy.mockResolvedValue([{ status: "PENDIENTE", _count: 1 }]);
+    prismaMock.holiday.findMany.mockResolvedValue([]);
+    prismaMock.call.count.mockResolvedValue(0);
+    prismaMock.campaign.findUnique.mockResolvedValue(campaign);
+    prismaMock.campaignCustomer.findFirst.mockResolvedValue(queueRow);
+
+    const created = await app.inject({
+      method: "POST",
+      url: "/campaigns/from-filter",
+      payload: {
+        name: "Lista tramo 1",
+        description: "Lista filtrada",
+        stageFilter: 1,
+        minOverdueInstallments: 2,
+        maxAttemptsPerDay: 3,
+        maxAttemptsPerWeek: 5,
+        activate: true
+      }
+    });
+    expect(created.statusCode).toBe(200);
+    expect(created.json().matchedCustomers).toBe(1);
+    expect(prismaMock.customer.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        delinquencyStage: 1,
+        currentOverdueInstallments: { gte: 2 },
+        doNotCall: false,
+        askedIfRobot: false
+      })
+    }));
+
+    const selected = await app.inject({
+      method: "POST",
+      url: "/campaigns/from-selection",
+      payload: {
+        name: "Grupo seleccionado",
+        customerIds: [customerId, customerId],
+        concurrencyLimit: 4,
+        activate: true
+      }
+    });
+    expect(selected.statusCode).toBe(200);
+    expect(selected.json()).toEqual(expect.objectContaining({
+      requestedCustomers: 1,
+      foundCustomers: 1,
+      eligibleCustomers: 1,
+      excludedCustomers: 0
+    }));
+    expect(prismaMock.customer.findMany).toHaveBeenLastCalledWith(expect.objectContaining({
+      where: { id: { in: [customerId] } }
+    }));
+    expect(prismaMock.campaign.create).toHaveBeenLastCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        name: "Grupo seleccionado",
+        status: "ACTIVA",
+        concurrencyLimit: 4,
+        speechMode: "DOCUMENT_STRICT"
+      })
+    }));
+
+    const queue = await app.inject({ method: "GET", url: "/dialer/queue" });
+    expect(queue.statusCode).toBe(200);
+    expect(queue.json().rows[0].customer.fullName).toBe("Maria Cliente");
+    expect(queue.json().statusCounts[0]).toEqual({ status: "PENDIENTE", _count: 1 });
+
+    const next = await app.inject({ method: "POST", url: `/campaigns/${campaignId}/dial-next`, payload: { dryRun: true } });
+    expect(next.statusCode).toBe(200);
+    expect(next.json()).toEqual(expect.objectContaining({ status: "READY" }));
+    expect(next.json().item.customer.phonePrimary).toBe("999999999");
+
+    const batch = await app.inject({ method: "POST", url: `/campaigns/${campaignId}/dial-batch`, payload: { limit: 3, dryRun: true, now: "2026-06-20T16:00:00.000Z" } });
+    expect(batch.statusCode).toBe(200);
+    expect(batch.json()).toEqual(expect.objectContaining({ status: "READY", requested: 3 }));
+    expect(batch.json().eligible).toHaveLength(1);
+    await app.close();
+  });
+
+  it("supports Retell custom functions for identity, promises, do-not-call, SMS and payment links", async () => {
+    const app = await makeApp();
+    prismaMock.customer.findUnique.mockResolvedValue({ id: customerId, birthDate: new Date("1990-01-15") });
+    prismaMock.paymentPromise.create.mockResolvedValue({ id: "promise-1", status: "PENDIENTE" });
+    prismaMock.customer.update.mockResolvedValue({ id: customerId, doNotCall: true });
+    prismaMock.call.update.mockResolvedValue({ id: callId, doNotCallRequested: true });
+
+    const identity = await app.inject({ method: "POST", url: "/retell/functions/validate-identity", payload: { customerId, birthDate: "1990-01-15" } });
+    expect(identity.json()).toEqual({ validated: true });
+
+    const promise = await app.inject({ method: "POST", url: "/retell/functions/register-promise", payload: { customerId, callId, amount: 250, promisedDate: "2026-06-04" } });
+    expect(promise.statusCode).toBe(200);
+
+    const doNotCall = await app.inject({ method: "POST", url: "/retell/functions/do-not-call", payload: { customerId, callId } });
+    expect(doNotCall.json()).toEqual({ ok: true });
+
+    const sms = await app.inject({ method: "POST", url: "/retell/functions/send-sms", payload: { customerId, callId, phoneTo: "999999999", templateName: "LLAMADA_CORTADA", payload: {} } });
+    expect(sms.json()).toEqual(expect.objectContaining({ status: "MOCK_RECORDED", mode: "mock", delivered: false }));
+
+    const link = await app.inject({ method: "POST", url: "/retell/functions/get-payment-link", payload: { customerId } });
+    expect(link.json().url).toContain(customerId);
+    await app.close();
+  });
+
+  it("returns dashboard summary, CSV export, debug traces and readiness", async () => {
+    const app = await makeApp();
+    prismaMock.call.count.mockResolvedValue(10);
+    prismaMock.call.aggregate.mockResolvedValueOnce({ _avg: { durationSeconds: 90 } }).mockResolvedValueOnce({ _sum: { livePaymentAmount: 300 }, _count: 1 });
+    prismaMock.paymentPromise.groupBy.mockResolvedValue([{ status: "PENDIENTE", _count: 2 }]);
+    prismaMock.paymentPromise.count.mockResolvedValue(2);
+    prismaMock.paymentPromise.aggregate.mockResolvedValue({ _sum: { amount: 500 } });
+    prismaMock.humanEscalation.count.mockResolvedValue(1);
+    prismaMock.whatsappMessage.count.mockResolvedValue(3);
+    prismaMock.systemLog.count.mockResolvedValue(0);
+    prismaMock.outboxEvent.aggregate.mockResolvedValue({ _sum: { retries: 0 } });
+    prismaMock.qualityReview.count.mockResolvedValue(1);
+    prismaMock.qualityReview.aggregate.mockResolvedValue({ _avg: { score: 92.5 } });
+    prismaMock.call.groupBy.mockResolvedValue([{ callResult: "PAYMENT_PROMISE", _count: 4 }]);
+    prismaMock.customer.groupBy.mockResolvedValue([{ delinquencyStage: 1, _count: 5 }]);
+    prismaMock.call.findMany.mockResolvedValue([{ id: callId, retellCallId: "r1", status: "COMPLETED", callResult: "PAYMENT_PROMISE", detectedIntent: "PROMETE_PAGAR", detectedProfile: "NEGOCIADOR", createdAt: new Date("2026-06-02T00:00:00Z") }]);
+    prismaMock.systemLog.findMany.mockResolvedValue([{ id: "log-1" }]);
+    prismaMock.callEvent.findMany.mockResolvedValue([]);
+    prismaMock.outboxEvent.findMany.mockResolvedValue([]);
+
+    const summary = await app.inject({ method: "GET", url: "/dashboard/summary" });
+    expect(summary.statusCode).toBe(200);
+    expect(summary.json().impact.botVsManualBaseline).toBe("PENDING_BASELINE");
+
+    const csv = await app.inject({ method: "GET", url: "/dashboard/export/calls.csv" });
+    expect(csv.body).toContain("retell_call_id");
+
+    const debug = await app.inject({ method: "GET", url: "/debug/trace/trace-1" });
+    expect(debug.json().traceId).toBe("trace-1");
+
+    const ready = await app.inject({ method: "GET", url: "/ready" });
+    expect(ready.statusCode).toBe(200);
+    await app.close();
+  });
+
+  it("runs demo scenarios and creates the expected post-call artifacts", async () => {
+    const app = await makeApp();
+    prismaMock.customer.findUnique.mockResolvedValue({
+      id: customerId,
+      fullName: "Maria Cliente",
+      phonePrimary: "999999999",
+      phoneWhatsapp: "999999999",
+      delinquencyStage: 2,
+      brokenPromisesCount: 2,
+      trustVoteUsed: false,
+      weeklyInstallmentAmount: "250.00"
+    });
+    prismaMock.call.create.mockResolvedValue({
+      id: callId,
+      customerId,
+      retellCallId: "retell-demo",
+      status: "COMPLETED",
+      callResult: "PAYMENT_PROMISE",
+      debugTraceId: "demo-trace"
+    });
+    prismaMock.callTurn.createMany.mockResolvedValue({ count: 4 });
+    prismaMock.callEvent.create.mockResolvedValue({ id: "event-1" });
+    prismaMock.paymentPromise.create.mockResolvedValue({ id: "promise-1", customerId, callId, status: "PENDIENTE", promisedDate: new Date("2026-06-04") });
+    prismaMock.whatsappMessage.create.mockResolvedValue({ id: "wa-1", status: "SENT", templateName: "POST_LLAMADA_PROMESA" });
+    prismaMock.outboxEvent.create.mockResolvedValue({ id: "outbox-1" });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/demo/run-scenario",
+      payload: { customerId, campaignId, scenario: "payment_promise" }
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json().promise.status).toBe("PENDIENTE");
+    expect(response.json().whatsapp.status).toBe("SENT");
+    expect(prismaMock.call.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ callResult: "PAYMENT_PROMISE", detectedIntent: "PROMETE_PAGAR" })
+    }));
+    await app.close();
+  });
+
+  it("exposes role permissions, telephony config and processes a DIANA voice turn", async () => {
+    const app = await makeApp();
+    const customer = {
+      id: customerId,
+      fullName: "Maria Cliente",
+      phonePrimary: "999999999",
+      phoneWhatsapp: "999999999",
+      currentOverdueInstallments: 2,
+      weeklyInstallmentAmount: { toString: () => "250.00" },
+      totalOverdueAmount: { toString: () => "500.00" },
+      delinquencyStage: 2,
+      brokenPromisesCount: 1,
+      trustVoteUsed: false
+    };
+    const call = {
+      id: callId,
+      customerId,
+      retellCallId: "asterisk-demo",
+      status: "IN_PROGRESS",
+      debugTraceId: "voice-trace"
+    };
+    const session = {
+      id: "44444444-4444-4444-8444-444444444444",
+      customerId,
+      callId,
+      status: "ACTIVE",
+      channelId: "dashboard-demo",
+      startedAt: new Date("2026-06-14T00:00:00Z"),
+      customer,
+      call,
+      turns: []
+    };
+
+    prismaMock.rolePermission.findMany.mockResolvedValue([{ id: "role-1", role: "ADMIN", permission: "voice:configure", description: "Configurar voz" }]);
+    prismaMock.telephonyAccount.upsert.mockImplementation(({ create }) => Promise.resolve({ id: "55555555-5555-4555-8555-555555555555", ...create }));
+    prismaMock.customer.findUnique.mockResolvedValue(customer);
+    prismaMock.call.create.mockResolvedValue(call);
+    prismaMock.voiceSession.create.mockResolvedValue(session);
+    prismaMock.voiceSession.findUnique.mockResolvedValue(session);
+    prismaMock.voiceTurn.create.mockImplementation(({ data }) => Promise.resolve({ id: "turn-1", ...data }));
+    prismaMock.call.update.mockResolvedValue({ ...call, detectedIntent: "PROMETE_PAGAR" });
+    prismaMock.paymentPromise.create.mockResolvedValue({ id: "promise-voice", customerId, callId, status: "PENDIENTE" });
+    prismaMock.whatsappMessage.create.mockResolvedValue({ id: "wa-voice", status: "SENT" });
+
+    const roles = await app.inject({ method: "GET", url: "/roles/permissions" });
+    expect(roles.statusCode).toBe(200);
+    expect(roles.json().matrix.some((item: any) => item.permission === "voice:operate")).toBe(true);
+
+    const telephony = await app.inject({ method: "POST", url: "/telephony/accounts", payload: { alias: "GINA2", accountNumber: "51904341408", sipUri: "ia.conecta-bit.com" } });
+    expect(telephony.statusCode).toBe(200);
+
+    const config = await app.inject({ method: "GET", url: "/voice/config" });
+    expect(config.statusCode).toBe(200);
+    expect(config.json().audioSocket.port).toBeTypeOf("number");
+
+    const voice = await app.inject({ method: "POST", url: "/voice/sessions/demo", payload: { customerId, text: "Puedo pagar manana por Yape." } });
+    expect(voice.statusCode).toBe(200);
+    // Validacion de negocio: en el primer turno DIANA pide fecha de nacimiento antes de aceptar promesas.
+    expect(voice.json().turn.response.text.toLowerCase()).toContain("fecha de nacimiento");
+    expect(voice.json().turn.response.intent).not.toBe("PROMETE_PAGAR");
+    expect(prismaMock.paymentPromise.create).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("creates SMS, WhatsApp and outbox follow-up when an outbound call fails", async () => {
+    const { runFailedOutboundFollowUp } = await import("../../src/modules/voice/voice-orchestrator.service.js");
+    const session = {
+      id: "44444444-4444-4444-8444-444444444444",
+      customerId,
+      callId,
+      startedAt: new Date(Date.now() - 5_000),
+      customer: {
+        id: customerId,
+        fullName: "Maria Cliente",
+        phonePrimary: "999999999",
+        phoneWhatsapp: "999999999"
+      },
+      call: {
+        id: callId,
+        retellCallId: "asterisk-demo",
+        debugTraceId: "voice-trace",
+        retellRawPayload: { source: "asterisk-audiosocket" }
+      }
+    };
+    prismaMock.voiceSession.findUnique.mockResolvedValue(session);
+    prismaMock.call.update.mockResolvedValue({ id: callId, status: "TECHNICAL_ERROR" });
+    prismaMock.customer.update.mockResolvedValue({ id: customerId, contactStatus: "NO_CONTESTA" });
+    prismaMock.whatsappMessage.create.mockResolvedValue({ id: "wa-failed", status: "MOCK_RECORDED", templateName: "LLAMADA_CORTADA" });
+    prismaMock.outboxEvent.create.mockResolvedValue({ id: "outbox-failed", status: "PROCESSED" });
+    prismaMock.voiceSession.update.mockResolvedValue({ ...session, status: "FAILED" });
+
+    const result = await runFailedOutboundFollowUp({
+      sessionId: session.id,
+      reason: "Originate failed para 51999999999 via globalgo-trunk",
+      originalPhoneNumber: "999999999",
+      dialNumber: "51999999999"
+    });
+
+    expect(result.whatsapp.status).toBe("MOCK_RECORDED");
+    expect(result.sms.status).toBe("MOCK_RECORDED");
+    expect(result.outbox.status).toBe("PROCESSED");
+    expect(result.voiceMessage).toContain("soy DIANA");
+    expect(prismaMock.call.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: callId },
+      data: expect.objectContaining({ callResult: "TECHNICAL_ERROR", nextAction: "REINTENTAR_LLAMADA" })
+    }));
+    expect(prismaMock.whatsappMessage.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ templateName: "LLAMADA_CORTADA" })
+    }));
+    expect(prismaMock.outboxEvent.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ eventType: "FAILED_CALL_FOLLOW_UP", status: "PROCESSED" })
+    }));
+  });
+
+  it("links AudioSocket UUID to the original customer session and builds a data-driven greeting", async () => {
+    const { attachAudioSocketToSession, buildInitialVoiceGreeting } = await import("../../src/modules/voice/voice-orchestrator.service.js");
+    const sessionId = "44444444-4444-4444-8444-444444444444";
+    const customer = {
+      id: customerId,
+      fullName: "Iam Carpio",
+      currentOverdueInstallments: 3,
+      totalOverdueAmount: { toString: () => "720.00" },
+      delinquencyStage: 2
+    };
+    const session = {
+      id: sessionId,
+      customerId,
+      callId,
+      channelId: "ami-originate-old",
+      status: "ACTIVE",
+      metadata: { source: "asterisk-ami" },
+      customer,
+      call: { id: callId },
+      telephonyAccount: { id: "tel-1" },
+      turns: []
+    };
+
+    prismaMock.voiceSession.findUnique.mockResolvedValue(session);
+    prismaMock.voiceSession.update.mockResolvedValue({ ...session, channelId: "rtp-channel" });
+
+    const linked = await attachAudioSocketToSession({
+      sessionId,
+      channelId: "rtp-channel",
+      remoteAddress: "172.18.0.4"
+    });
+    const greeting = await buildInitialVoiceGreeting(sessionId);
+
+    expect(linked?.channelId).toBe("rtp-channel");
+    expect(prismaMock.voiceSession.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: sessionId },
+      data: expect.objectContaining({ channelId: "rtp-channel", status: "ACTIVE" })
+    }));
+    expect(greeting).toContain("Carpio");
+    expect(greeting).toContain("Global Go");
+    expect(greeting).not.toContain("3 cuotas");
+    expect(greeting).not.toContain("720.00 soles");
+  });
+});

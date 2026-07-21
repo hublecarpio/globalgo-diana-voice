@@ -1,0 +1,14 @@
+.git
+.codex-tmp
+.local
+.vscode
+node_modules
+dist
+coverage
+.env
+.env.*
+npm-debug.log*
+dashboard/node_modules
+dashboard/dist
+dashboard/.env*
+*.log

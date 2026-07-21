@@ -1,0 +1,261 @@
+version: "3.8"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-diana}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-diana}
+      POSTGRES_DB: ${POSTGRES_DB:-diana}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks: [diana]
+    deploy:
+      replicas: 1
+      placement:
+        constraints: [node.role == manager]
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    networks: [diana]
+    deploy:
+      replicas: 1
+      placement:
+        constraints: [node.role == manager]
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+
+  api:
+    image: ${REGISTRY:-local}/diana-api:${TAG:-prod}
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 3000
+      SEED_ON_START: ${SEED_ON_START:-false}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-diana}:${POSTGRES_PASSWORD:-diana}@postgres:5432/${POSTGRES_DB:-diana}
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET}
+      RETELL_API_KEY: ${RETELL_API_KEY:-}
+      RETELL_WEBHOOK_SECRET: ${RETELL_WEBHOOK_SECRET:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_LLM_MODEL: ${OPENAI_LLM_MODEL:-gpt-4.1-mini}
+      OPENAI_LLM_TIMEOUT_MS: ${OPENAI_LLM_TIMEOUT_MS:-8000}
+      OPENAI_ADAPTIVE_ROUTING_ENABLED: ${OPENAI_ADAPTIVE_ROUTING_ENABLED:-true}
+      OPENAI_REASONING_MODEL: ${OPENAI_REASONING_MODEL:-gpt-5.6-sol}
+      OPENAI_REASONING_EFFORT: ${OPENAI_REASONING_EFFORT:-low}
+      OPENAI_REASONING_TIMEOUT_MS: ${OPENAI_REASONING_TIMEOUT_MS:-5500}
+      OPENAI_STT_MODEL: ${OPENAI_STT_MODEL:-gpt-4o-mini-transcribe}
+      OPENAI_TTS_MODEL: ${OPENAI_TTS_MODEL:-gpt-4o-mini-tts}
+      OPENAI_TTS_VOICE: ${OPENAI_TTS_VOICE:-alloy}
+      VOICE_MODE: ${VOICE_MODE:-mock}
+      VOICE_PIPELINE_MODE: ${VOICE_PIPELINE_MODE:-realtime}
+      VOICE_REALTIME_ENABLED: ${VOICE_REALTIME_ENABLED:-false}
+      OPENAI_REALTIME_MODEL: ${OPENAI_REALTIME_MODEL:-gpt-realtime-2}
+      OPENAI_REALTIME_VOICE: ${OPENAI_REALTIME_VOICE:-cedar}
+      OPENAI_REALTIME_VOICE_ID: ${OPENAI_REALTIME_VOICE_ID:-}
+      OPENAI_REALTIME_SPEED: ${OPENAI_REALTIME_SPEED:-1.0}
+      OPENAI_REALTIME_REASONING_EFFORT: ${OPENAI_REALTIME_REASONING_EFFORT:-minimal}
+      OPENAI_REALTIME_TIMEOUT_MS: ${OPENAI_REALTIME_TIMEOUT_MS:-15000}
+      REALTIME_TRANSCRIBE_MODEL: ${REALTIME_TRANSCRIBE_MODEL:-gpt-4o-mini-transcribe}
+      REALTIME_TRANSCRIBE_LANGUAGE: ${REALTIME_TRANSCRIBE_LANGUAGE:-es}
+      VOICE_VAD_TYPE: ${VOICE_VAD_TYPE:-semantic_vad}
+      VOICE_VAD_EAGERNESS: ${VOICE_VAD_EAGERNESS:-medium}
+      VOICE_VAD_SILENCE_MS: ${VOICE_VAD_SILENCE_MS:-320}
+      VOICE_VAD_THRESHOLD: ${VOICE_VAD_THRESHOLD:-0.42}
+      VOICE_NOISE_REDUCTION: ${VOICE_NOISE_REDUCTION:-near_field}
+      VOICE_AUDIO_GATE_ENABLED: ${VOICE_AUDIO_GATE_ENABLED:-true}
+      VOICE_AUDIO_MIN_RMS: ${VOICE_AUDIO_MIN_RMS:-260}
+      VOICE_AUDIO_NOISE_MULTIPLIER: ${VOICE_AUDIO_NOISE_MULTIPLIER:-1.8}
+      VOICE_AUDIO_SPEECH_START_FRAMES: ${VOICE_AUDIO_SPEECH_START_FRAMES:-2}
+      VOICE_AUDIO_HANGOVER_FRAMES: ${VOICE_AUDIO_HANGOVER_FRAMES:-18}
+      VOICE_REALTIME_OUTPUT_FORMAT: ${VOICE_REALTIME_OUTPUT_FORMAT:-pcmu}
+      VOICE_REALTIME_PCM_SAMPLE_RATE: ${VOICE_REALTIME_PCM_SAMPLE_RATE:-24000}
+      VOICE_BARGE_IN_MIN_PLAYBACK_MS: ${VOICE_BARGE_IN_MIN_PLAYBACK_MS:-120}
+      VOICE_BARGE_IN_MIN_PENDING_MS: ${VOICE_BARGE_IN_MIN_PENDING_MS:-40}
+      VOICE_OUTPUT_GAIN: ${VOICE_OUTPUT_GAIN:-0.86}
+      VOICE_PLAYBACK_PREBUFFER_MS: ${VOICE_PLAYBACK_PREBUFFER_MS:-120}
+      VOICE_AUDIO_LOOKAHEAD_FRAMES: ${VOICE_AUDIO_LOOKAHEAD_FRAMES:-3}
+      VOICE_PRECONNECT_ENABLED: ${VOICE_PRECONNECT_ENABLED:-true}
+      VOICE_PRECONNECT_TTL_MS: ${VOICE_PRECONNECT_TTL_MS:-90000}
+      OUTBOUND_RETRY_ENABLED: ${OUTBOUND_RETRY_ENABLED:-true}
+      OUTBOUND_MIN_ATTEMPTS: ${OUTBOUND_MIN_ATTEMPTS:-5}
+      OUTBOUND_RETRY_DELAYS_SECONDS: ${OUTBOUND_RETRY_DELAYS_SECONDS:-90,300,900,3600}
+      TRANSFER_NUMBER: ${TRANSFER_NUMBER:-}
+      STT_PROVIDER: ${STT_PROVIDER:-openai}
+      DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
+      DEEPGRAM_STT_MODEL: ${DEEPGRAM_STT_MODEL:-nova-3}
+      DEEPGRAM_STT_LANGUAGE: ${DEEPGRAM_STT_LANGUAGE:-es}
+      DEEPGRAM_ENDPOINTING_MS: ${DEEPGRAM_ENDPOINTING_MS:-550}
+      TTS_PROVIDER: ${TTS_PROVIDER:-edge}
+      CARTESIA_API_KEY: ${CARTESIA_API_KEY:-}
+      CARTESIA_VERSION: ${CARTESIA_VERSION:-2025-04-16}
+      CARTESIA_TTS_MODEL: ${CARTESIA_TTS_MODEL:-sonic-2}
+      CARTESIA_TTS_VOICE_ID: ${CARTESIA_TTS_VOICE_ID:-}
+      CARTESIA_TTS_SPEED: ${CARTESIA_TTS_SPEED:-normal}
+      EDGE_TTS_VOICE: ${EDGE_TTS_VOICE:-es-PE-CamilaNeural}
+      EDGE_TTS_RATE: ${EDGE_TTS_RATE:-+0%}
+      EDGE_TTS_PITCH: ${EDGE_TTS_PITCH:-+0Hz}
+      ASTERISK_AUDIOSOCKET_ENABLED: "true"
+      ASTERISK_AUDIOSOCKET_HOST: 0.0.0.0
+      ASTERISK_AUDIOSOCKET_PORT: 9092
+      ASTERISK_AUDIOSOCKET_TARGET: api:9092
+      ASTERISK_AMI_MODE: real
+      ASTERISK_AMI_HOST: asterisk
+      ASTERISK_AMI_PORT: 5038
+      ASTERISK_AMI_USERNAME: ${ASTERISK_AMI_USERNAME:-diana}
+      ASTERISK_AMI_PASSWORD: ${ASTERISK_AMI_PASSWORD}
+      ASTERISK_ALIAS: ${ASTERISK_ALIAS:-GINA2}
+      ASTERISK_ACCOUNT: ${ASTERISK_ACCOUNT}
+      ASTERISK_URI: ${ASTERISK_URI:-ia.conecta-bit.com}
+      ASTERISK_CALLER_ID: ${ASTERISK_CALLER_ID}
+      ASTERISK_TRUNK_ENDPOINT: ${ASTERISK_TRUNK_ENDPOINT:-globalgo-trunk}
+      ASTERISK_PASSWORD_SECRET: ${ASTERISK_PASSWORD_SECRET:-ASTERISK_SIP_PASSWORD}
+      ASTERISK_SIP_PASSWORD: ${ASTERISK_SIP_PASSWORD}
+      ASTERISK_ORIGINATE_MODE: ${ASTERISK_ORIGINATE_MODE:-local}
+      CHATWOOT_BASE_URL: ${CHATWOOT_BASE_URL:-}
+      CHATWOOT_ACCESS_TOKEN: ${CHATWOOT_ACCESS_TOKEN:-}
+      CHATWOOT_ACCOUNT_ID: ${CHATWOOT_ACCOUNT_ID:-}
+      CHATWOOT_INBOX_ID: ${CHATWOOT_INBOX_ID:-}
+      N8N_PORTFOLIO_URL: ${N8N_PORTFOLIO_URL:-}
+      N8N_PORTFOLIO_TIMEOUT_MS: ${N8N_PORTFOLIO_TIMEOUT_MS:-15000}
+      N8N_PORTFOLIO_CACHE_TTL_MS: ${N8N_PORTFOLIO_CACHE_TTL_MS:-300000}
+      SMS_MODE: ${SMS_MODE:-mock}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+      TWILIO_MESSAGING_SERVICE_SID: ${TWILIO_MESSAGING_SERVICE_SID:-}
+      TWILIO_FROM_NUMBER: ${TWILIO_FROM_NUMBER:-}
+      WHATSAPP_MODE: ${WHATSAPP_MODE:-mock}
+      WHATSAPP_CLOUD_TOKEN: ${WHATSAPP_CLOUD_TOKEN:-}
+      WHATSAPP_CLOUD_PHONE_NUMBER_ID: ${WHATSAPP_CLOUD_PHONE_NUMBER_ID:-}
+      WHATSAPP_CLOUD_API_VERSION: ${WHATSAPP_CLOUD_API_VERSION:-v20.0}
+      CORS_ORIGIN: ${CORS_ORIGIN:-https://diana.globalgo.site}
+    networks: [diana, web]
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+      update_config:
+        order: start-first
+        failure_action: rollback
+      labels:
+        traefik.enable: "true"
+        traefik.docker.network: hublecarpioglobalnet
+        traefik.http.routers.diana-api.entrypoints: websecure
+        traefik.http.routers.diana-api.rule: Host(`${API_HOST:-dianaapi.globalgo.site}`)
+        traefik.http.routers.diana-api.tls.certresolver: letsencryptresolver
+        traefik.http.services.diana-api.loadbalancer.server.port: "3000"
+
+  asterisk:
+    image: ${REGISTRY:-local}/diana-asterisk:${TAG:-prod}
+    environment:
+      ASTERISK_AUDIOSOCKET_TARGET: api:9092
+      ASTERISK_ALIAS: ${ASTERISK_ALIAS:-GINA2}
+      ASTERISK_ACCOUNT: ${ASTERISK_ACCOUNT}
+      ASTERISK_URI: ${ASTERISK_URI:-ia.conecta-bit.com}
+      ASTERISK_AMI_USERNAME: ${ASTERISK_AMI_USERNAME:-diana}
+      ASTERISK_AMI_PASSWORD: ${ASTERISK_AMI_PASSWORD}
+      ASTERISK_TRUNK_ENDPOINT: ${ASTERISK_TRUNK_ENDPOINT:-globalgo-trunk}
+      ASTERISK_CALLER_ID: ${ASTERISK_CALLER_ID}
+      ASTERISK_PASSWORD_SECRET: ${ASTERISK_PASSWORD_SECRET:-ASTERISK_SIP_PASSWORD}
+      ASTERISK_SIP_PASSWORD: ${ASTERISK_SIP_PASSWORD}
+      ASTERISK_EXTERNAL_IP: ${ASTERISK_EXTERNAL_IP:-}
+      ASTERISK_LOCAL_NET: ${ASTERISK_LOCAL_NET:-10.0.0.0/8}
+      ASTERISK_RTP_START: ${ASTERISK_RTP_START:-10000}
+      ASTERISK_RTP_END: ${ASTERISK_RTP_END:-10010}
+    ports:
+      - target: 5060
+        published: 5060
+        protocol: udp
+        mode: host
+      - target: 5060
+        published: 5060
+        protocol: tcp
+        mode: host
+      - target: 10000
+        published: 10000
+        protocol: udp
+        mode: host
+      - target: 10001
+        published: 10001
+        protocol: udp
+        mode: host
+      - target: 10002
+        published: 10002
+        protocol: udp
+        mode: host
+      - target: 10003
+        published: 10003
+        protocol: udp
+        mode: host
+      - target: 10004
+        published: 10004
+        protocol: udp
+        mode: host
+      - target: 10005
+        published: 10005
+        protocol: udp
+        mode: host
+      - target: 10006
+        published: 10006
+        protocol: udp
+        mode: host
+      - target: 10007
+        published: 10007
+        protocol: udp
+        mode: host
+      - target: 10008
+        published: 10008
+        protocol: udp
+        mode: host
+      - target: 10009
+        published: 10009
+        protocol: udp
+        mode: host
+      - target: 10010
+        published: 10010
+        protocol: udp
+        mode: host
+    networks: [diana]
+    deploy:
+      replicas: 1
+      placement:
+        constraints: [node.labels.asterisk == true]
+      restart_policy:
+        condition: any
+        delay: 5s
+
+  dashboard:
+    image: ${REGISTRY:-local}/diana-dashboard:${TAG:-prod}
+    networks: [diana, web]
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+      labels:
+        traefik.enable: "true"
+        traefik.docker.network: hublecarpioglobalnet
+        traefik.http.routers.diana-dashboard.entrypoints: websecure
+        traefik.http.routers.diana-dashboard.rule: Host(`${DASHBOARD_HOST:-diana.globalgo.site}`)
+        traefik.http.routers.diana-dashboard.tls.certresolver: letsencryptresolver
+        traefik.http.services.diana-dashboard.loadbalancer.server.port: "80"
+
+volumes:
+  postgres-data:
+  redis-data:
+
+networks:
+  diana:
+    driver: overlay
+    attachable: true
+  web:
+    external: true
+    name: hublecarpioglobalnet

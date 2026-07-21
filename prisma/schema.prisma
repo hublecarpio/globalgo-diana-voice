@@ -1,0 +1,470 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  ADMIN
+  COBRANZA
+  SUPERVISOR
+  QA
+  SOLO_LECTURA
+}
+
+enum CampaignStatus {
+  BORRADOR
+  ACTIVA
+  PAUSADA
+  FINALIZADA
+}
+
+enum PromiseStatus {
+  PENDIENTE
+  CUMPLIDA
+  INCUMPLIDA
+  CANCELADA
+  VENCIDA
+}
+
+model User {
+  id             String          @id @default(uuid()) @db.Uuid
+  name           String
+  email          String          @unique
+  passwordHash   String          @map("password_hash")
+  role           UserRole
+  active         Boolean         @default(true)
+  createdAt      DateTime        @default(now()) @map("created_at")
+  updatedAt      DateTime        @updatedAt @map("updated_at")
+  campaigns      Campaign[]
+  qualityReviews QualityReview[]
+
+  @@map("users")
+}
+
+model RolePermission {
+  id          String   @id @default(uuid()) @db.Uuid
+  role        UserRole
+  permission  String
+  description String?
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@unique([role, permission])
+  @@index([role])
+  @@map("role_permissions")
+}
+
+model Customer {
+  id                         String             @id @default(uuid()) @db.Uuid
+  externalId                 String?            @map("external_id")
+  dni                        String
+  fullName                   String             @map("full_name")
+  birthDate                  DateTime           @map("birth_date") @db.Date
+  phonePrimary               String             @map("phone_primary")
+  phoneSecondary             String?            @map("phone_secondary")
+  phoneWhatsapp              String?            @map("phone_whatsapp")
+  vehicleModel               String?            @map("vehicle_model")
+  currentOverdueInstallments Int                @default(0) @map("current_overdue_installments")
+  weeklyInstallmentAmount    Decimal            @map("weekly_installment_amount") @db.Decimal(12, 2)
+  totalOverdueAmount         Decimal            @map("total_overdue_amount") @db.Decimal(12, 2)
+  delinquencyStage           Int                @map("delinquency_stage")
+  lastPaymentDate            DateTime?          @map("last_payment_date") @db.Date
+  brokenPromisesCount        Int                @default(0) @map("broken_promises_count")
+  trustVoteUsed              Boolean            @default(false) @map("trust_vote_used")
+  trustVoteUsedAt            DateTime?          @map("trust_vote_used_at")
+  doNotCall                  Boolean            @default(false) @map("do_not_call")
+  askedIfRobot               Boolean            @default(false) @map("asked_if_robot")
+  preferredPaymentFrequency  String?            @map("preferred_payment_frequency")
+  contactStatus              String             @default("NUEVO") @map("contact_status")
+  collectionStatus           String             @default("EN_MORA") @map("collection_status")
+  lastCallAt                 DateTime?          @map("last_call_at")
+  nextAction                 String?            @map("next_action")
+  createdAt                  DateTime           @default(now()) @map("created_at")
+  updatedAt                  DateTime           @updatedAt @map("updated_at")
+  calls                      Call[]
+  promises                   PaymentPromise[]
+  paymentClaims              PaymentClaim[]
+  whatsappMessages           WhatsappMessage[]
+  humanEscalations           HumanEscalation[]
+  campaignCustomers          CampaignCustomer[]
+  voiceSessions              VoiceSession[]
+
+  @@index([dni])
+  @@index([phonePrimary])
+  @@index([phoneWhatsapp])
+  @@index([delinquencyStage])
+  @@index([doNotCall])
+  @@index([askedIfRobot])
+  @@map("customers")
+}
+
+model TelephonyAccount {
+  id                   String         @id @default(uuid()) @db.Uuid
+  alias                String         @unique
+  provider             String         @default("ASTERISK")
+  accountNumber        String         @map("account_number")
+  sipUri               String         @map("sip_uri")
+  callerIds            String[]       @default([]) @map("caller_ids")
+  passwordSecret       String?        @map("password_secret")
+  allowSip             Boolean        @default(true) @map("allow_sip")
+  allowInterconnection Boolean        @default(true) @map("allow_interconnection")
+  allowPinFree         Boolean        @default(false) @map("allow_pin_free")
+  messageBalance       Boolean        @default(false) @map("message_balance")
+  messageTimeout       Boolean        @default(false) @map("message_timeout")
+  active               Boolean        @default(true)
+  audioSocketHost      String         @default("0.0.0.0") @map("audiosocket_host")
+  audioSocketPort      Int            @default(9092) @map("audiosocket_port")
+  createdAt            DateTime       @default(now()) @map("created_at")
+  updatedAt            DateTime       @updatedAt @map("updated_at")
+  voiceSessions        VoiceSession[]
+
+  @@index([accountNumber])
+  @@index([active])
+  @@map("telephony_accounts")
+}
+
+model ProviderConfig {
+  id        String   @id @default(uuid()) @db.Uuid
+  provider  String
+  service   String
+  mode      String   @default("mock")
+  settings  Json
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@unique([provider, service])
+  @@index([active])
+  @@map("provider_configs")
+}
+
+model Campaign {
+  id                 String             @id @default(uuid()) @db.Uuid
+  name               String
+  description        String?
+  stageFilter        Int?               @map("stage_filter")
+  status             CampaignStatus     @default(BORRADOR)
+  startDate          DateTime?          @map("start_date") @db.Date
+  endDate            DateTime?          @map("end_date") @db.Date
+  allowedStartTime   String             @default("08:00") @map("allowed_start_time")
+  allowedEndTime     String             @default("21:00") @map("allowed_end_time")
+  maxAttemptsPerDay  Int                @default(3) @map("max_attempts_per_day")
+  maxAttemptsPerWeek Int                @default(5) @map("max_attempts_per_week")
+  concurrencyLimit   Int                @default(3) @map("concurrency_limit")
+  speechMode         String             @default("DOCUMENT_STRICT") @map("speech_mode")
+  randomizeCallTime  Boolean            @default(true) @map("randomize_call_time")
+  createdBy          String?            @map("created_by") @db.Uuid
+  createdAt          DateTime           @default(now()) @map("created_at")
+  updatedAt          DateTime           @updatedAt @map("updated_at")
+  creator            User?              @relation(fields: [createdBy], references: [id])
+  customers          CampaignCustomer[]
+  calls              Call[]
+
+  @@map("campaigns")
+}
+
+model CampaignCustomer {
+  id               String    @id @default(uuid()) @db.Uuid
+  campaignId       String    @map("campaign_id") @db.Uuid
+  customerId       String    @map("customer_id") @db.Uuid
+  status           String    @default("PENDIENTE")
+  attemptsCount    Int       @default(0) @map("attempts_count")
+  attemptsThisWeek Int       @default(0) @map("attempts_this_week")
+  lastAttemptAt    DateTime? @map("last_attempt_at")
+  nextAttemptAt    DateTime? @map("next_attempt_at")
+  excludedReason   String?   @map("excluded_reason")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+  campaign         Campaign  @relation(fields: [campaignId], references: [id])
+  customer         Customer  @relation(fields: [customerId], references: [id])
+
+  @@unique([campaignId, customerId])
+  @@map("campaign_customers")
+}
+
+model Call {
+  id                       String            @id @default(uuid()) @db.Uuid
+  retellCallId             String?           @unique @map("retell_call_id")
+  campaignId               String?           @map("campaign_id") @db.Uuid
+  customerId               String            @map("customer_id") @db.Uuid
+  phoneCalled              String            @map("phone_called")
+  direction                String            @default("OUTBOUND")
+  status                   String
+  startedAt                DateTime?         @map("started_at")
+  endedAt                  DateTime?         @map("ended_at")
+  durationSeconds          Int?              @map("duration_seconds")
+  callResult               String?           @map("call_result")
+  identityValidationStatus String?           @map("identity_validation_status")
+  detectedProfile          String?           @map("detected_profile")
+  detectedIntent           String?           @map("detected_intent")
+  nonPaymentReason         String?           @map("non_payment_reason")
+  livePaymentDone          Boolean           @default(false) @map("live_payment_done")
+  livePaymentAmount        Decimal?          @map("live_payment_amount") @db.Decimal(12, 2)
+  promiseId                String?           @map("promise_id") @db.Uuid
+  proofRequested           Boolean           @default(false) @map("proof_requested")
+  proofPhone               String?           @map("proof_phone")
+  transferredToHuman       Boolean           @default(false) @map("transferred_to_human")
+  doNotCallRequested       Boolean           @default(false) @map("do_not_call_requested")
+  askedIfRobot             Boolean           @default(false) @map("asked_if_robot")
+  emotionalState           String?           @map("emotional_state")
+  hangupType               String?           @map("hangup_type")
+  nextAction               String?           @map("next_action")
+  recordingUrl             String?           @map("recording_url")
+  transcript               String?
+  summary                  String?
+  retellRawPayload         Json?             @map("retell_raw_payload")
+  debugTraceId             String?           @map("debug_trace_id")
+  createdAt                DateTime          @default(now()) @map("created_at")
+  updatedAt                DateTime          @updatedAt @map("updated_at")
+  campaign                 Campaign?         @relation(fields: [campaignId], references: [id])
+  customer                 Customer          @relation(fields: [customerId], references: [id])
+  events                   CallEvent[]
+  turns                    CallTurn[]
+  promises                 PaymentPromise[]
+  paymentClaims            PaymentClaim[]
+  whatsappMessages         WhatsappMessage[]
+  humanEscalations         HumanEscalation[]
+  qualityReviews           QualityReview[]
+  voiceSessions            VoiceSession[]
+
+  @@index([retellCallId])
+  @@index([customerId])
+  @@index([startedAt])
+  @@index([detectedIntent])
+  @@index([detectedProfile])
+  @@index([callResult])
+  @@map("calls")
+}
+
+model VoiceSession {
+  id                 String            @id @default(uuid()) @db.Uuid
+  callId             String?           @map("call_id") @db.Uuid
+  customerId         String?           @map("customer_id") @db.Uuid
+  telephonyAccountId String?           @map("telephony_account_id") @db.Uuid
+  channelId          String?           @map("channel_id")
+  direction          String            @default("OUTBOUND")
+  status             String            @default("ACTIVE")
+  audioCodec         String            @default("slin16") @map("audio_codec")
+  sttProvider        String            @default("openai") @map("stt_provider")
+  llmProvider        String            @default("openai") @map("llm_provider")
+  ttsProvider        String            @default("openai") @map("tts_provider")
+  startedAt          DateTime          @default(now()) @map("started_at")
+  endedAt            DateTime?         @map("ended_at")
+  lastActivityAt     DateTime          @updatedAt @map("last_activity_at")
+  summary            String?
+  metadata           Json?
+  call               Call?             @relation(fields: [callId], references: [id])
+  customer           Customer?         @relation(fields: [customerId], references: [id])
+  telephonyAccount   TelephonyAccount? @relation(fields: [telephonyAccountId], references: [id])
+  turns              VoiceTurn[]
+
+  @@index([callId])
+  @@index([customerId])
+  @@index([channelId])
+  @@index([status])
+  @@map("voice_sessions")
+}
+
+model VoiceTurn {
+  id             String       @id @default(uuid()) @db.Uuid
+  sessionId      String       @map("session_id") @db.Uuid
+  speaker        String
+  inputText      String?      @map("input_text")
+  outputText     String?      @map("output_text")
+  intentDetected String?      @map("intent_detected")
+  toolName       String?      @map("tool_name")
+  toolPayload    Json?        @map("tool_payload")
+  latencyMs      Int?         @map("latency_ms")
+  confidence     Decimal?     @db.Decimal(5, 4)
+  createdAt      DateTime     @default(now()) @map("created_at")
+  session        VoiceSession @relation(fields: [sessionId], references: [id])
+
+  @@index([sessionId])
+  @@map("voice_turns")
+}
+
+model CallEvent {
+  id               String    @id @default(uuid()) @db.Uuid
+  callId           String?   @map("call_id") @db.Uuid
+  retellCallId     String?   @map("retell_call_id")
+  eventType        String    @map("event_type")
+  eventPayload     Json      @map("event_payload")
+  idempotencyKey   String    @unique @map("idempotency_key")
+  receivedAt       DateTime  @default(now()) @map("received_at")
+  processedAt      DateTime? @map("processed_at")
+  processingStatus String    @default("RECEIVED") @map("processing_status")
+  errorMessage     String?   @map("error_message")
+  call             Call?     @relation(fields: [callId], references: [id])
+
+  @@index([idempotencyKey])
+  @@map("call_events")
+}
+
+model CallTurn {
+  id             String   @id @default(uuid()) @db.Uuid
+  callId         String   @map("call_id") @db.Uuid
+  speaker        String
+  message        String
+  timestampMs    Int?     @map("timestamp_ms")
+  intentDetected String?  @map("intent_detected")
+  confidence     Decimal? @db.Decimal(5, 4)
+  createdAt      DateTime @default(now()) @map("created_at")
+  call           Call     @relation(fields: [callId], references: [id])
+
+  @@map("call_turns")
+}
+
+model PaymentPromise {
+  id                    String            @id @default(uuid()) @db.Uuid
+  customerId            String            @map("customer_id") @db.Uuid
+  callId                String?           @map("call_id") @db.Uuid
+  amount                Decimal           @db.Decimal(12, 2)
+  promisedDate          DateTime          @map("promised_date") @db.Date
+  status                PromiseStatus     @default(PENDIENTE)
+  reminderDayBeforeSent Boolean           @default(false) @map("reminder_day_before_sent")
+  reminderSameDaySent   Boolean           @default(false) @map("reminder_same_day_sent")
+  createdAt             DateTime          @default(now()) @map("created_at")
+  fulfilledAt           DateTime?         @map("fulfilled_at")
+  brokenAt              DateTime?         @map("broken_at")
+  notes                 String?
+  customer              Customer          @relation(fields: [customerId], references: [id])
+  call                  Call?             @relation(fields: [callId], references: [id])
+  whatsappMessages      WhatsappMessage[]
+
+  @@index([customerId])
+  @@index([status])
+  @@index([promisedDate])
+  @@map("promises")
+}
+
+model PaymentClaim {
+  id              String    @id @default(uuid()) @db.Uuid
+  customerId      String    @map("customer_id") @db.Uuid
+  callId          String    @map("call_id") @db.Uuid
+  claimDate       DateTime  @map("claim_date") @db.Date
+  proofReceived   Boolean   @default(false) @map("proof_received")
+  proofReceivedAt DateTime? @map("proof_received_at")
+  status          String
+  notes           String?
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+  customer        Customer  @relation(fields: [customerId], references: [id])
+  call            Call      @relation(fields: [callId], references: [id])
+
+  @@map("payment_claims")
+}
+
+model WhatsappMessage {
+  id                String          @id @default(uuid()) @db.Uuid
+  customerId        String          @map("customer_id") @db.Uuid
+  callId            String?         @map("call_id") @db.Uuid
+  promiseId         String?         @map("promise_id") @db.Uuid
+  templateName      String          @map("template_name")
+  phoneTo           String          @map("phone_to")
+  payload           Json
+  status            String
+  providerMessageId String?         @map("provider_message_id")
+  sentAt            DateTime?       @map("sent_at")
+  errorMessage      String?         @map("error_message")
+  createdAt         DateTime        @default(now()) @map("created_at")
+  customer          Customer        @relation(fields: [customerId], references: [id])
+  call              Call?           @relation(fields: [callId], references: [id])
+  promise           PaymentPromise? @relation(fields: [promiseId], references: [id])
+
+  @@index([customerId])
+  @@map("whatsapp_messages")
+}
+
+model HumanEscalation {
+  id               String    @id @default(uuid()) @db.Uuid
+  customerId       String    @map("customer_id") @db.Uuid
+  callId           String?   @map("call_id") @db.Uuid
+  reason           String
+  priority         String
+  assignedTo       String?   @map("assigned_to") @db.Uuid
+  status           String
+  scheduledAt      DateTime? @map("scheduled_at")
+  preferredChannel String?   @map("preferred_channel")
+  notes            String?
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+  customer         Customer  @relation(fields: [customerId], references: [id])
+  call             Call?     @relation(fields: [callId], references: [id])
+
+  @@index([status])
+  @@map("human_escalations")
+}
+
+model AuditLog {
+  id         String   @id @default(uuid()) @db.Uuid
+  actorType  String   @map("actor_type")
+  actorId    String?  @map("actor_id")
+  action     String
+  entityType String   @map("entity_type")
+  entityId   String   @map("entity_id")
+  before     Json?
+  after      Json?
+  metadata   Json?
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@map("audit_logs")
+}
+
+model SystemLog {
+  id           String   @id @default(uuid()) @db.Uuid
+  level        String
+  service      String
+  traceId      String   @map("trace_id")
+  customerId   String?  @map("customer_id")
+  callId       String?  @map("call_id")
+  retellCallId String?  @map("retell_call_id")
+  action       String
+  message      String
+  context      Json?
+  errorStack   String?  @map("error_stack")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  @@index([traceId])
+  @@map("system_logs")
+}
+
+model OutboxEvent {
+  id          String    @id @default(uuid()) @db.Uuid
+  eventType   String    @map("event_type")
+  payload     Json
+  status      String    @default("PENDING")
+  retries     Int       @default(0)
+  nextRetryAt DateTime? @map("next_retry_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  processedAt DateTime? @map("processed_at")
+
+  @@map("outbox_events")
+}
+
+model Holiday {
+  id     String   @id @default(uuid()) @db.Uuid
+  date   DateTime @db.Date
+  name   String
+  active Boolean  @default(true)
+
+  @@map("holidays")
+}
+
+model QualityReview {
+  id                   String   @id @default(uuid()) @db.Uuid
+  callId               String   @map("call_id") @db.Uuid
+  reviewerId           String   @map("reviewer_id") @db.Uuid
+  score                Decimal  @db.Decimal(5, 2)
+  soundedHuman         Boolean  @map("sounded_human")
+  legalComplianceOk    Boolean  @map("legal_compliance_ok")
+  identityValidationOk Boolean  @map("identity_validation_ok")
+  notes                String?
+  createdAt            DateTime @default(now()) @map("created_at")
+  call                 Call     @relation(fields: [callId], references: [id])
+  reviewer             User     @relation(fields: [reviewerId], references: [id])
+
+  @@map("quality_reviews")
+}

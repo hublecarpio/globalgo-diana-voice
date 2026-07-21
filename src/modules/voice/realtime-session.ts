@@ -1,0 +1,645 @@
+import net from "node:net";
+import WebSocket from "ws";
+import { env } from "../../config/env.js";
+import { logger } from "../../config/logger.js";
+import {
+  ASTERISK_AUDIO_RATE,
+  AudioNoiseGate,
+  FRAME_DURATION_MS,
+  SLIN_FRAME_BYTES,
+  computeAudioEndMs,
+  computeFramesDue,
+  computePrebufferBytes,
+  resamplePcm16,
+  smoothPcm16
+} from "./audio-processing.js";
+import { pcm16ToUlaw, ulawToPcm16 } from "./ulaw.js";
+import {
+  buildRealtimeGreetingInstructions,
+  buildRealtimeInstructions,
+  handleRealtimeTool,
+  loadRealtimeSession,
+  persistRealtimeTurn,
+  realtimeToolDefinitions
+} from "./realtime-tools.js";
+import { finishVoiceSession, runFailedOutboundFollowUp } from "./voice-orchestrator.service.js";
+
+const FRAME_AUDIO = 0x10;
+const SILENCE_ULAW_BYTE = 0xff;
+const PLAYBACK_BURST_CAP_FRAMES = 5;
+
+function encodeAudioFrame(slin: Buffer) {
+  const header = Buffer.alloc(3);
+  header.writeUInt8(FRAME_AUDIO, 0);
+  header.writeUInt16BE(slin.length, 1);
+  return Buffer.concat([header, slin]);
+}
+
+class PacedPlayer {
+  private queue = Buffer.alloc(0);
+  private timer: NodeJS.Timeout | null = null;
+  private playbackStartedAt = 0;
+  private clockStart = 0;
+  private framesWrittenSinceStart = 0;
+  private lastOutputSample = 0;
+  private totalEnqueuedBytes = 0;
+  private totalWrittenBytes = 0;
+  private totalWrittenFrames = 0;
+  private underrunCount = 0;
+  private flushedBytes = 0;
+  private responseActive = false;
+  private readonly prebufferBytes = computePrebufferBytes(env.VOICE_PLAYBACK_PREBUFFER_MS);
+
+  constructor(private socket: net.Socket) {}
+
+  enqueue(slin: Buffer) {
+    const output = smoothPcm16(slin, this.lastOutputSample, env.VOICE_OUTPUT_GAIN);
+    this.queue = Buffer.concat([this.queue, output]);
+    this.totalEnqueuedBytes += output.length;
+    if (output.length >= 2) this.lastOutputSample = output.readInt16LE(output.length - 2);
+    if (!this.timer && this.queue.length >= this.prebufferBytes) this.startTimer();
+  }
+
+  /** Arranca el drenado aunque la cola no llegue al prebuffer (colas cortas de fin de respuesta). */
+  startDraining() {
+    if (!this.timer && this.queue.length > 0) this.startTimer();
+  }
+
+  setResponseActive(active: boolean) {
+    this.responseActive = active;
+  }
+
+  private startTimer() {
+    this.clockStart = Date.now();
+    // Se conserva entre re-arranques dentro de la misma respuesta (underruns):
+    // el umbral de barge-in no debe re-armarse a mitad de una frase.
+    if (!this.playbackStartedAt) this.playbackStartedAt = this.clockStart;
+    this.framesWrittenSinceStart = 0;
+    this.timer = setInterval(() => this.tick(), FRAME_DURATION_MS);
+  }
+
+  private stopTimer() {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    if (!this.responseActive) this.playbackStartedAt = 0;
+    this.clockStart = 0;
+    this.framesWrittenSinceStart = 0;
+  }
+
+  private tick() {
+    const framesDue = computeFramesDue(this.clockStart, Date.now());
+    if (this.queue.length === 0) {
+      if (this.responseActive && framesDue > this.framesWrittenSinceStart) this.underrunCount += 1;
+      this.stopTimer();
+      return;
+    }
+    const availableFrames = Math.ceil(this.queue.length / SLIN_FRAME_BYTES);
+    let toWrite = Math.min(framesDue - this.framesWrittenSinceStart, availableFrames, PLAYBACK_BURST_CAP_FRAMES);
+    while (toWrite > 0 && this.queue.length > 0) {
+      let frame = this.queue.subarray(0, SLIN_FRAME_BYTES);
+      const consumedBytes = frame.length;
+      this.queue = this.queue.subarray(Math.min(SLIN_FRAME_BYTES, this.queue.length));
+      if (frame.length < SLIN_FRAME_BYTES) frame = Buffer.concat([frame, Buffer.alloc(SLIN_FRAME_BYTES - frame.length)]);
+      if (!this.socket.destroyed) {
+        this.socket.write(encodeAudioFrame(frame));
+        // Contar solo los bytes reales de la cola (sin el padding del frame final)
+        // para que writtenBytes - itemStartEnqueuedBytes mida audio real.
+        this.totalWrittenBytes += consumedBytes;
+        this.totalWrittenFrames += 1;
+      }
+      this.framesWrittenSinceStart += 1;
+      toWrite -= 1;
+    }
+  }
+
+  get pendingMs() {
+    return (this.queue.length / SLIN_FRAME_BYTES) * FRAME_DURATION_MS;
+  }
+
+  /** Tiempo desde que el audio EMPIEZA A SONAR (arranque del timer), no desde el primer enqueue. */
+  get playingMs() {
+    return this.playbackStartedAt ? Date.now() - this.playbackStartedAt : 0;
+  }
+
+  get enqueuedBytes() {
+    return this.totalEnqueuedBytes;
+  }
+
+  get writtenBytes() {
+    return this.totalWrittenBytes;
+  }
+
+  flush() {
+    this.flushedBytes += this.queue.length;
+    this.queue = Buffer.alloc(0);
+    this.lastOutputSample = 0;
+    this.responseActive = false;
+    this.stopTimer();
+    this.playbackStartedAt = 0;
+    // Resincronizar la invariante written = enqueued - cola: sin esto, cada
+    // barge-in deja un deficit permanente que corrompe audio_end_ms futuros.
+    this.totalEnqueuedBytes = this.totalWrittenBytes;
+  }
+
+  stop() {
+    this.flush();
+  }
+
+  stats() {
+    return {
+      enqueuedBytes: this.totalEnqueuedBytes,
+      writtenBytes: this.totalWrittenBytes,
+      writtenFrames: this.totalWrittenFrames,
+      pendingBytes: this.queue.length,
+      flushedBytes: this.flushedBytes,
+      underruns: this.underrunCount,
+      prebufferBytes: this.prebufferBytes
+    };
+  }
+}
+
+function decodeRealtimeAudio(deltaBase64: string) {
+  const audio = Buffer.from(deltaBase64, "base64");
+  if (env.VOICE_REALTIME_OUTPUT_FORMAT === "pcm16") {
+    return resamplePcm16(audio, env.VOICE_REALTIME_PCM_SAMPLE_RATE, ASTERISK_AUDIO_RATE);
+  }
+  return ulawToPcm16(audio);
+}
+
+export function buildRealtimeVoiceConfig(): string | { id: string } {
+  const customVoiceId = env.OPENAI_REALTIME_VOICE_ID?.trim();
+  return customVoiceId ? { id: customVoiceId } : env.OPENAI_REALTIME_VOICE;
+}
+
+export function buildRealtimeOutputAudioConfig() {
+  return {
+    format: env.VOICE_REALTIME_OUTPUT_FORMAT === "pcm16"
+      ? { type: "audio/pcm", rate: env.VOICE_REALTIME_PCM_SAMPLE_RATE }
+      : { type: "audio/pcmu" },
+    voice: buildRealtimeVoiceConfig(),
+    speed: env.OPENAI_REALTIME_SPEED
+  };
+}
+
+function isIgnorableRealtimeError(code: unknown) {
+  const normalized = String(code ?? "").toLowerCase();
+  return (
+    normalized === "response_cancel_not_active" ||
+    normalized.includes("truncat") ||
+    normalized.includes("item_not_found")
+  );
+}
+
+export class RealtimeCallSession {
+  private ws: WebSocket | null = null;
+  private socket: net.Socket | null = null;
+  private player: PacedPlayer | null = null;
+  private onClose: () => void = () => undefined;
+  private session: any = null;
+  private closed = false;
+  private attached = false;
+  private greeted = false;
+  private sessionConfigured = false;
+  private pendingEnd: "none" | "hangup" | "transfer" = "none";
+  private log: ReturnType<typeof logger.child>;
+  private noiseGate = new AudioNoiseGate({
+    enabled: env.VOICE_AUDIO_GATE_ENABLED,
+    minRms: env.VOICE_AUDIO_MIN_RMS,
+    noiseMultiplier: env.VOICE_AUDIO_NOISE_MULTIPLIER,
+    speechStartFrames: env.VOICE_AUDIO_SPEECH_START_FRAMES,
+    hangoverFrames: env.VOICE_AUDIO_HANGOVER_FRAMES,
+    lookaheadFrames: env.VOICE_AUDIO_LOOKAHEAD_FRAMES
+  });
+  // Tracking del item de audio en curso (para conversation.item.truncate).
+  private currentItemId: string | null = null;
+  private itemStartEnqueuedBytes = 0;
+  // Tras un barge-in aceptado, descartar deltas en vuelo de la respuesta
+  // cancelada hasta que el servidor cree la respuesta siguiente.
+  private suppressAudioUntilNextResponse = false;
+  // Telemetria de fluidez.
+  private turnStartedAt = 0;
+  private awaitingFirstAudioDelta = false;
+  private ttfbSamplesMs: number[] = [];
+  private bargeInsAccepted = 0;
+  private bargeInsIgnored = 0;
+
+  constructor(
+    socket: net.Socket | null,
+    private sessionId: string,
+    onClose: () => void = () => undefined
+  ) {
+    this.log = logger.child({ sessionId });
+    if (socket) this.attachSocket(socket, onClose);
+  }
+
+  /** Adjunta el AudioSocket a una sesion (preparada o no): crea el player y habilita el saludo. */
+  attachSocket(socket: net.Socket, onClose: () => void): void {
+    if (this.closed || this.attached) return;
+    this.socket = socket;
+    this.onClose = onClose;
+    this.player = new PacedPlayer(socket);
+    this.attached = true;
+    this.maybeGreet();
+  }
+
+  /** True si la sesion preparada sigue siendo utilizable (WS OPEN/CONNECTING, sin attach ni cierre). */
+  isPreparedUsable(): boolean {
+    if (this.closed || this.attached) return false;
+    const state = this.ws?.readyState;
+    return state === WebSocket.OPEN || state === WebSocket.CONNECTING;
+  }
+
+  async start(): Promise<boolean> {
+    this.session = await loadRealtimeSession(this.sessionId);
+    // La sesion pudo descartarse (TTL/originate fallido) mientras cargaba la DB:
+    // sin este guard se abriria un WS a OpenAI que nadie cerraria jamas.
+    if (this.closed) return false;
+    if (!this.session) {
+      this.log.warn("RealtimeCallSession: sesion no encontrada");
+      return false;
+    }
+    if (!env.OPENAI_API_KEY) {
+      this.log.error("OPENAI_API_KEY no configurada; realtime desactivado");
+      return false;
+    }
+    this.connectOpenAI();
+    return true;
+  }
+
+  pushCallerAudio(slin: Buffer) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    for (const frame of this.noiseGate.process(slin)) {
+      const ulaw = frame.every((byte) => byte === 0)
+        ? Buffer.alloc(frame.length >> 1, SILENCE_ULAW_BYTE)
+        : pcm16ToUlaw(frame);
+      this.send({ type: "input_audio_buffer.append", audio: ulaw.toString("base64") });
+    }
+  }
+
+  private connectOpenAI() {
+    if (this.closed) return;
+    const url = `wss://api.openai.com/v1/realtime?model=${encodeURIComponent(env.OPENAI_REALTIME_MODEL)}`;
+    const ws = new WebSocket(url, {
+      headers: { Authorization: `Bearer ${env.OPENAI_API_KEY}` },
+      handshakeTimeout: env.OPENAI_REALTIME_TIMEOUT_MS
+    });
+    this.ws = ws;
+
+    const timer = setTimeout(() => {
+      if (ws.readyState !== WebSocket.OPEN) {
+        this.log.error("Timeout conectando a OpenAI Realtime");
+        ws.terminate();
+        this.failover("openai_timeout").catch(() => undefined);
+      }
+    }, env.OPENAI_REALTIME_TIMEOUT_MS);
+
+    ws.on("open", () => {
+      clearTimeout(timer);
+      this.log.info({ model: env.OPENAI_REALTIME_MODEL, preconnected: !this.attached }, "OpenAI Realtime conectado");
+      this.configure();
+    });
+    ws.on("message", (data) => this.onMessage(data.toString()).catch((error) => this.log.error({ error }, "Realtime message failed")));
+    ws.on("error", (error) => {
+      clearTimeout(timer);
+      this.log.error({ error: (error as Error).message }, "Error WS OpenAI");
+      this.failover("openai_error").catch(() => undefined);
+    });
+    ws.on("close", () => {
+      if (!this.closed) {
+        this.log.warn("OpenAI cerro conexion");
+        this.end("openai_closed").catch(() => undefined);
+      }
+    });
+  }
+
+  private configure() {
+    const turnDetection = env.VOICE_VAD_TYPE === "semantic_vad"
+      ? { type: "semantic_vad", eagerness: env.VOICE_VAD_EAGERNESS }
+      : { type: "server_vad", silence_duration_ms: env.VOICE_VAD_SILENCE_MS, prefix_padding_ms: 160, threshold: env.VOICE_VAD_THRESHOLD };
+
+    this.send({
+      type: "session.update",
+      session: {
+        type: "realtime",
+        output_modalities: ["audio"],
+        reasoning: { effort: env.OPENAI_REALTIME_REASONING_EFFORT },
+        instructions: buildRealtimeInstructions(this.session),
+        audio: {
+          input: {
+            format: { type: "audio/pcmu" },
+            ...(env.VOICE_NOISE_REDUCTION !== "off" ? { noise_reduction: { type: env.VOICE_NOISE_REDUCTION } } : {}),
+            transcription: { model: env.REALTIME_TRANSCRIBE_MODEL, language: env.REALTIME_TRANSCRIBE_LANGUAGE },
+            turn_detection: turnDetection
+          },
+          output: buildRealtimeOutputAudioConfig()
+        },
+        tools: realtimeToolDefinitions(),
+        tool_choice: "auto"
+      }
+    });
+  }
+
+  private async onMessage(raw: string) {
+    let msg: any;
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      return;
+    }
+
+    switch (msg.type) {
+      case "session.updated":
+        this.sessionConfigured = true;
+        this.maybeGreet();
+        break;
+      case "response.created":
+        this.suppressAudioUntilNextResponse = false;
+        break;
+      case "input_audio_buffer.speech_started":
+        this.onSpeechStarted();
+        break;
+      case "input_audio_buffer.speech_stopped":
+        this.turnStartedAt = Date.now();
+        this.awaitingFirstAudioDelta = true;
+        break;
+      case "conversation.item.input_audio_transcription.completed":
+        if (msg.transcript) await persistRealtimeTurn(this.session, { userText: msg.transcript });
+        break;
+      case "response.output_audio.delta":
+      case "response.audio.delta":
+        this.onAudioDelta(msg);
+        break;
+      case "response.output_audio.done":
+      case "response.audio.done":
+        this.player?.setResponseActive(false);
+        this.player?.startDraining();
+        break;
+      case "response.output_audio_transcript.done":
+      case "response.audio_transcript.done":
+        if (msg.transcript) await persistRealtimeTurn(this.session, { assistantText: msg.transcript });
+        break;
+      case "response.function_call_arguments.done":
+        await this.onToolCall(msg);
+        break;
+      case "response.done":
+        this.player?.setResponseActive(false);
+        this.player?.startDraining();
+        this.currentItemId = null;
+        this.itemStartEnqueuedBytes = this.player?.enqueuedBytes ?? 0;
+        if (this.pendingEnd !== "none") {
+          const action = this.pendingEnd;
+          this.pendingEnd = "none";
+          this.afterFarewell(action);
+        }
+        break;
+      case "error":
+        if (!isIgnorableRealtimeError(msg.error?.code)) this.log.error({ error: msg.error }, "Error OpenAI Realtime");
+        break;
+      default:
+        break;
+    }
+  }
+
+  private onAudioDelta(msg: any) {
+    // Sin socket adjuntado no hay player: descartar (el saludo espera al attach, no deberia ocurrir).
+    if (!this.player) return;
+    if (this.suppressAudioUntilNextResponse) return;
+    if (this.awaitingFirstAudioDelta && this.turnStartedAt) {
+      this.ttfbSamplesMs.push(Date.now() - this.turnStartedAt);
+      this.awaitingFirstAudioDelta = false;
+    }
+    const itemId = typeof msg.item_id === "string" && msg.item_id ? msg.item_id : null;
+    if (itemId && itemId !== this.currentItemId) {
+      this.currentItemId = itemId;
+      this.itemStartEnqueuedBytes = this.player.enqueuedBytes;
+    }
+    this.player.setResponseActive(true);
+    this.player.enqueue(decodeRealtimeAudio(msg.delta));
+  }
+
+  private onSpeechStarted() {
+    if (!this.player) return;
+    // Si hay audio encolado pero aun no ha sonado nada (ventana de prebuffer),
+    // cancelar es seguro: el cliente no oyo nada que se pueda cortar a medias.
+    const nothingPlayedYet = this.player.pendingMs > 0 && this.player.playingMs === 0;
+    if (
+      nothingPlayedYet ||
+      (this.player.pendingMs >= env.VOICE_BARGE_IN_MIN_PENDING_MS &&
+        this.player.playingMs >= env.VOICE_BARGE_IN_MIN_PLAYBACK_MS)
+    ) {
+      this.bargeInsAccepted += 1;
+      this.suppressAudioUntilNextResponse = true;
+      if (this.currentItemId) {
+        const audioEndMs = computeAudioEndMs(this.player.writtenBytes, this.itemStartEnqueuedBytes);
+        this.send({
+          type: "conversation.item.truncate",
+          item_id: this.currentItemId,
+          content_index: 0,
+          audio_end_ms: audioEndMs
+        });
+      }
+      this.currentItemId = null;
+      this.itemStartEnqueuedBytes = 0;
+      this.player.flush();
+      this.send({ type: "response.cancel" });
+    } else if (this.player.pendingMs > 0) {
+      this.bargeInsIgnored += 1;
+      this.log.info({
+        pendingMs: Math.round(this.player.pendingMs),
+        playingMs: Math.round(this.player.playingMs)
+      }, "Ignorando barge-in temprano para evitar audio cortado");
+    }
+  }
+
+  private maybeGreet() {
+    if (this.greeted || !this.sessionConfigured || !this.attached) return;
+    this.greeted = true;
+    this.greet();
+  }
+
+  private greet() {
+    this.send({
+      type: "response.create",
+      response: {
+        instructions: buildRealtimeGreetingInstructions(this.session)
+      }
+    });
+  }
+
+  private async onToolCall(msg: any) {
+    let args: Record<string, any> = {};
+    try {
+      args = JSON.parse(msg.arguments || "{}");
+    } catch {
+      args = {};
+    }
+    const result = await handleRealtimeTool(this.session, msg.name, args);
+    await persistRealtimeTurn(this.session, { toolName: msg.name, assistantText: `[tool:${msg.name}]` });
+    this.send({ type: "conversation.item.create", item: { type: "function_call_output", call_id: msg.call_id, output: result.output } });
+    this.send({ type: "response.create" });
+    if (result.endCall) this.pendingEnd = result.endCall;
+  }
+
+  private afterFarewell(action: "hangup" | "transfer") {
+    const started = Date.now();
+    const poll = setInterval(() => {
+      if (this.closed) {
+        clearInterval(poll);
+        return;
+      }
+      if ((this.player?.pendingMs ?? 0) > 0 && Date.now() - started < 30_000) return;
+      clearInterval(poll);
+      setTimeout(() => {
+        if (!this.closed) this.end(action === "transfer" ? "transfer_requested" : "agent_hangup").catch(() => undefined);
+      }, 500);
+    }, 100);
+  }
+
+  private async failover(reason: string) {
+    if (!this.attached) {
+      // Sesion preparada sin attach: descartar en silencio; el AudioSocket aun
+      // puede llegar y seguira el camino frio (o legacy) sin follow-up prematuro.
+      this.log.warn({ reason }, "Preconexion realtime fallida; descartando sesion preparada");
+      this.disposePrepared(reason);
+      return;
+    }
+    this.log.warn({ reason }, "Realtime no disponible; disparando seguimiento multicanal");
+    try {
+      await runFailedOutboundFollowUp({ sessionId: this.sessionId, reason });
+    } catch (error) {
+      this.log.error({ error }, "Fallo seguimiento multicanal");
+    }
+    await this.end(reason);
+  }
+
+  private send(obj: unknown) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(obj));
+  }
+
+  private fluencySummary() {
+    const sorted = [...this.ttfbSamplesMs].sort((a, b) => a - b);
+    const count = sorted.length;
+    return {
+      ttfb: {
+        count,
+        p50: count ? sorted[Math.floor((count - 1) / 2)] : 0,
+        max: count ? sorted[count - 1] : 0
+      },
+      bargeInsAccepted: this.bargeInsAccepted,
+      bargeInsIgnored: this.bargeInsIgnored,
+      underruns: this.player?.stats().underruns ?? 0,
+      recoveredFrames: this.noiseGate.stats().recoveredFrames
+    };
+  }
+
+  /**
+   * Descarta una sesion preparada NO adjuntada: cierra el WS en silencio, sin
+   * finishVoiceSession ni frame de terminacion de AudioSocket (no hay socket).
+   */
+  disposePrepared(reason: string): void {
+    if (this.closed || this.attached) return;
+    this.closed = true;
+    removePreparedEntry(this.sessionId);
+    this.log.info({ reason }, "Descartando sesion realtime preparada sin attach");
+    try {
+      // terminate() tambien aborta handshakes en CONNECTING.
+      this.ws?.terminate();
+    } catch {
+      // noop
+    }
+  }
+
+  async end(reason: string) {
+    if (this.closed) return;
+    if (!this.attached) {
+      this.disposePrepared(reason);
+      return;
+    }
+    this.closed = true;
+    this.log.info({
+      reason,
+      audioGate: this.noiseGate.stats(),
+      playback: this.player?.stats(),
+      fluency: this.fluencySummary()
+    }, "Cerrando RealtimeCallSession");
+    this.player?.stop();
+    try {
+      this.ws?.close();
+    } catch {
+      // noop
+    }
+    if (this.socket && !this.socket.destroyed) {
+      try {
+        this.socket.write(Buffer.from([0x00, 0x00, 0x00]));
+        this.socket.end();
+      } catch {
+        // noop
+      }
+    }
+    await finishVoiceSession(this.sessionId, "COMPLETED").catch(() => undefined);
+    this.onClose();
+  }
+}
+
+type PreparedEntry = { session: RealtimeCallSession; timer: NodeJS.Timeout };
+
+const preparedSessions = new Map<string, PreparedEntry>();
+
+function removePreparedEntry(sessionId: string) {
+  const entry = preparedSessions.get(sessionId);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  preparedSessions.delete(sessionId);
+}
+
+/**
+ * Pre-conecta una sesion realtime mientras timbra el telefono: crea la sesion
+ * sin socket, carga datos y conecta/configura OpenAI. Fire-and-forget: nunca
+ * lanza. Al expirar el TTL sin attach se descarta en silencio.
+ */
+export function prepareRealtimeSession(sessionId: string): void {
+  try {
+    if (!env.VOICE_PRECONNECT_ENABLED || !env.OPENAI_API_KEY) return;
+    if (preparedSessions.has(sessionId)) return;
+
+    const session = new RealtimeCallSession(null, sessionId);
+    const timer = setTimeout(() => {
+      preparedSessions.delete(sessionId);
+      session.disposePrepared("preconnect_ttl_expired");
+    }, env.VOICE_PRECONNECT_TTL_MS);
+    timer.unref?.();
+    preparedSessions.set(sessionId, { session, timer });
+
+    session.start()
+      .then((started) => {
+        if (!started) {
+          removePreparedEntry(sessionId);
+          session.disposePrepared("preconnect_start_failed");
+        }
+      })
+      .catch((error) => {
+        logger.error({ error, sessionId }, "prepareRealtimeSession failed");
+        removePreparedEntry(sessionId);
+        session.disposePrepared("preconnect_start_error");
+      });
+  } catch (error) {
+    logger.error({ error, sessionId }, "prepareRealtimeSession failed");
+  }
+}
+
+/**
+ * Devuelve y retira del registro la sesion preparada si su WS sigue
+ * OPEN/CONNECTING y no expiro; limpia el TTL. Si no hay utilizable, null.
+ */
+export function takePreparedRealtimeSession(sessionId: string): RealtimeCallSession | null {
+  const entry = preparedSessions.get(sessionId);
+  if (!entry) return null;
+  removePreparedEntry(sessionId);
+  if (!entry.session.isPreparedUsable()) {
+    entry.session.disposePrepared("preconnect_stale");
+    return null;
+  }
+  return entry.session;
+}

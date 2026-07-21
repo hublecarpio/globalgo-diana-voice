@@ -1,0 +1,1281 @@
+import cors from "@fastify/cors";
+import helmet from "@fastify/helmet";
+import jwt from "@fastify/jwt";
+import rateLimit from "@fastify/rate-limit";
+import swagger from "@fastify/swagger";
+import swaggerUi from "@fastify/swagger-ui";
+import bcrypt from "bcryptjs";
+import { randomUUID } from "node:crypto";
+import Fastify from "fastify";
+import { z } from "zod";
+import type { Call } from "@prisma/client";
+import { prisma } from "./config/database.js";
+import { env } from "./config/env.js";
+import { logger } from "./config/logger.js";
+import { audioSocketState } from "./modules/asterisk/audiosocket.server.js";
+import { checkAsteriskAmiStatus, normalizeOutboundPhoneNumber } from "./modules/asterisk/ami.client.js";
+import { chatwootAdapter } from "./modules/chatwoot/chatwoot.adapter.js";
+import { canDial } from "./modules/campaigns/dialing.rules.js";
+import { dashboardSummary } from "./modules/dashboard/dashboard.service.js";
+import { buildRetellPrompt } from "./modules/conversation/prompt.factory.js";
+import { validateIdentity } from "./modules/customers/customer.rules.js";
+import { queryExternalPortfolio } from "./modules/portfolio/external-portfolio.service.js";
+import { retellAdapter } from "./modules/retell/retell.adapter.js";
+import { listRolePermissions } from "./modules/roles/role-policy.js";
+import { smsAdapter } from "./modules/sms/sms.adapter.js";
+import { checkOpenAiStatus, getVoiceProviderStatus, synthesizeSpeech, transcribeAudioBase64 } from "./modules/voice/openai-audio.service.js";
+import { finishVoiceSession, getVoiceRuntimeConfig, originateCustomerAsteriskCall, processVoiceTurn, runFailedOutboundFollowUp, startVoiceSession } from "./modules/voice/voice-orchestrator.service.js";
+import { whatsappAdapter } from "./modules/whatsapp/whatsapp.adapter.js";
+import { CallStatus, WhatsappTemplate } from "./shared/domain/enums.js";
+import { HttpError } from "./shared/errors/http-error.js";
+import { registerTraceMiddleware } from "./shared/middleware/trace.js";
+import { maskDni, maskPhone } from "./shared/utils/masking.js";
+
+export async function buildApp() {
+  const app = Fastify({ logger });
+
+  await app.register(helmet);
+  await app.register(cors, { origin: env.CORS_ORIGIN === "*" ? true : env.CORS_ORIGIN });
+  await app.register(rateLimit, { max: 120, timeWindow: "1 minute" });
+  await app.register(jwt, { secret: env.JWT_SECRET });
+  await app.register(swagger, {
+    openapi: {
+      info: { title: "DIANA API", version: "0.1.0" },
+      tags: [
+        { name: "auth" },
+        { name: "customers" },
+        { name: "campaigns" },
+        { name: "calls" },
+        { name: "retell" },
+        { name: "voice" },
+        { name: "telephony" },
+        { name: "roles" },
+        { name: "dashboard" },
+        { name: "portfolio" },
+        { name: "debug" }
+      ]
+    }
+  });
+  await app.register(swaggerUi, { routePrefix: "/docs" });
+  await registerTraceMiddleware(app);
+
+  app.setErrorHandler((error, _request, reply) => {
+    if (error instanceof HttpError) return reply.status(error.statusCode).send({ message: error.message });
+    app.log.error(error);
+    return reply.status(500).send({
+      message: "Internal server error",
+      detail: env.NODE_ENV === "production" ? undefined : error.message
+    });
+  });
+
+  app.decorate("authenticate", async (request: any) => request.jwtVerify());
+
+  app.post("/auth/login", async (request, reply) => {
+    const body = z.object({ email: z.string().email(), password: z.string().min(1) }).parse(request.body);
+    const user = await prisma.user.findUnique({ where: { email: body.email } });
+    if (!user || !user.active) throw new HttpError(401, "Invalid credentials");
+    const ok = await bcrypt.compare(body.password, user.passwordHash);
+    if (!ok) throw new HttpError(401, "Invalid credentials");
+    const token = app.jwt.sign({ sub: user.id, role: user.role, email: user.email });
+    return reply.send({ token, user: { id: user.id, name: user.name, email: user.email, role: user.role } });
+  });
+
+  app.get("/auth/me", { preHandler: [(app as any).authenticate] }, async (request: any) => {
+    return { user: request.user };
+  });
+
+  app.get("/roles/permissions", async () => {
+    const seeded = await prisma.rolePermission.findMany({ orderBy: [{ role: "asc" }, { permission: "asc" }] });
+    return { matrix: listRolePermissions(), seeded };
+  });
+
+  app.get("/telephony/accounts", async () => prisma.telephonyAccount.findMany({ orderBy: { createdAt: "desc" } }));
+  app.post("/telephony/accounts", async (request) => {
+    const body = z.object({
+      alias: z.string().min(1).default(env.ASTERISK_ALIAS),
+      accountNumber: z.string().min(6).default(env.ASTERISK_ACCOUNT),
+      sipUri: z.string().min(3).default(env.ASTERISK_URI),
+      callerIds: z.array(z.string()).default([env.ASTERISK_ACCOUNT]),
+      passwordSecret: z.string().default(env.ASTERISK_PASSWORD_SECRET),
+      allowSip: z.boolean().default(true),
+      allowInterconnection: z.boolean().default(true),
+      allowPinFree: z.boolean().default(false),
+      active: z.boolean().default(true),
+      audioSocketHost: z.string().default(env.ASTERISK_AUDIOSOCKET_HOST),
+      audioSocketPort: z.coerce.number().default(env.ASTERISK_AUDIOSOCKET_PORT)
+    }).parse(request.body ?? {});
+    return prisma.telephonyAccount.upsert({
+      where: { alias: body.alias },
+      create: body,
+      update: body
+    });
+  });
+
+  app.get("/providers/config", async () => prisma.providerConfig.findMany({ orderBy: [{ service: "asc" }, { provider: "asc" }] }));
+  app.get("/integrations/status", async () => {
+    const smsMissing = [
+      !env.TWILIO_ACCOUNT_SID ? "TWILIO_ACCOUNT_SID" : null,
+      !env.TWILIO_AUTH_TOKEN ? "TWILIO_AUTH_TOKEN" : null,
+      !env.TWILIO_MESSAGING_SERVICE_SID && !env.TWILIO_FROM_NUMBER ? "TWILIO_MESSAGING_SERVICE_SID or TWILIO_FROM_NUMBER" : null
+    ].filter(Boolean);
+    const whatsappMissing = [
+      !env.WHATSAPP_CLOUD_TOKEN ? "WHATSAPP_CLOUD_TOKEN" : null,
+      !env.WHATSAPP_CLOUD_PHONE_NUMBER_ID ? "WHATSAPP_CLOUD_PHONE_NUMBER_ID" : null
+    ].filter(Boolean);
+    const chatwootMissing = [
+      !env.CHATWOOT_BASE_URL ? "CHATWOOT_BASE_URL" : null,
+      !env.CHATWOOT_ACCESS_TOKEN ? "CHATWOOT_ACCESS_TOKEN" : null,
+      !env.CHATWOOT_ACCOUNT_ID ? "CHATWOOT_ACCOUNT_ID" : null,
+      !env.CHATWOOT_INBOX_ID ? "CHATWOOT_INBOX_ID" : null
+    ].filter(Boolean);
+    return {
+      sms: {
+        ok: env.SMS_MODE === "twilio" && smsMissing.length === 0,
+        mode: env.SMS_MODE,
+        provider: "twilio",
+        missing: env.SMS_MODE === "twilio" ? smsMissing : ["SMS_MODE=twilio"]
+      },
+      whatsapp: {
+        ok: env.WHATSAPP_MODE === "cloud" && whatsappMissing.length === 0,
+        mode: env.WHATSAPP_MODE,
+        provider: "whatsapp-cloud-api",
+        missing: env.WHATSAPP_MODE === "cloud" ? whatsappMissing : ["WHATSAPP_MODE=cloud"]
+      },
+      chatwoot: {
+        ok: chatwootMissing.length === 0,
+        mode: chatwootMissing.length === 0 ? "real" : "mock",
+        provider: "chatwoot",
+        missing: chatwootMissing
+      }
+    };
+  });
+
+  app.get("/portfolio/external", async (request) => {
+    const query = z.object({
+      min: z.coerce.number().int().min(0).default(8),
+      max: z.coerce.number().int().min(1).default(100),
+      page: z.coerce.number().int().min(1).default(1),
+      pageSize: z.coerce.number().int().min(10).max(100).default(50),
+      search: z.string().trim().max(120).optional(),
+      stage: z.coerce.number().int().min(1).max(4).optional(),
+      refresh: z.enum(["true", "false"]).transform((value) => value === "true").default("false")
+    }).refine((value) => value.max >= value.min, { message: "max debe ser mayor o igual que min" }).parse(request.query);
+    try {
+      return await queryExternalPortfolio(query);
+    } catch (error) {
+      throw new HttpError(502, error instanceof Error ? error.message : "No se pudo consultar la cartera n8n");
+    }
+  });
+
+  app.get("/voice/config", getVoiceRuntimeConfig);
+  app.get("/voice/sessions", async () =>
+    prisma.voiceSession.findMany({
+      orderBy: { startedAt: "desc" },
+      take: 100,
+      include: { customer: true, call: true, telephonyAccount: true, turns: { orderBy: { createdAt: "asc" } } }
+    })
+  );
+  app.post("/voice/sessions", async (request) => {
+    const body = z.object({
+      customerId: z.string().uuid().optional(),
+      callId: z.string().uuid().optional(),
+      telephonyAccountId: z.string().uuid().optional(),
+      channelId: z.string().optional(),
+      direction: z.enum(["INBOUND", "OUTBOUND"]).default("OUTBOUND"),
+      metadata: z.record(z.any()).optional()
+    }).parse(request.body ?? {});
+    return startVoiceSession(body);
+  });
+  app.post("/voice/sessions/demo", async (request) => {
+    const body = z.object({ customerId: z.string().uuid().optional(), text: z.string().default("Puedo pagar manana por Yape.") }).parse(request.body ?? {});
+    const customerId = body.customerId ?? (await prisma.customer.findFirst({ where: { doNotCall: false, askedIfRobot: false }, orderBy: { delinquencyStage: "desc" } }))?.id;
+    if (!customerId) throw new HttpError(404, "No demo customer available");
+    const session = await startVoiceSession({ customerId, channelId: `dashboard-demo-${randomUUID()}`, direction: "OUTBOUND", metadata: { source: "dashboard-demo" } });
+    const turn = await processVoiceTurn({ sessionId: session.id, text: body.text });
+    return { session, turn };
+  });
+  app.post("/voice/calls/originate", async (request, reply) => {
+    const body = z.object({
+      customerId: z.string().uuid(),
+      phoneNumber: z.string().optional(),
+      timeoutMs: z.coerce.number().default(45_000),
+      speechMode: z.enum(["DOCUMENT_STRICT", "NAME_ONLY_DEMO"]).default("DOCUMENT_STRICT")
+    }).parse(request.body);
+    const customer = await prisma.customer.findUnique({ where: { id: body.customerId } });
+    if (!customer) throw new HttpError(404, "Customer not found");
+    if (customer.doNotCall || customer.askedIfRobot) throw new HttpError(409, "Customer must not be called by bot");
+
+    let session = null as Awaited<ReturnType<typeof startVoiceSession>> | null;
+    try {
+      const originalPhoneNumber = body.phoneNumber ?? customer.phonePrimary;
+      const dialNumber = normalizeOutboundPhoneNumber(originalPhoneNumber);
+      const result = await originateCustomerAsteriskCall({
+        customerId: customer.id,
+        phoneNumber: originalPhoneNumber,
+        timeoutMs: body.timeoutMs,
+        retryAttempt: 1,
+        requestedBy: "api",
+        speechMode: body.speechMode
+      });
+      session = result.session;
+      return { session: result.session, originate: { ...result.originate, originalPhoneNumber, dialNumber } };
+    } catch (error: any) {
+      session = error.session ?? session;
+      if (!session) {
+        session = await startVoiceSession({
+          customerId: customer.id,
+          channelId: `ami-originate-${randomUUID()}`,
+          direction: "OUTBOUND",
+          metadata: {
+            source: "asterisk-ami",
+            requestedBy: "api",
+            speechMode: body.speechMode,
+            retryPlan: { attemptNumber: 1, maxAttempts: 5, phoneNumber: body.phoneNumber ?? customer.phonePrimary }
+          }
+        });
+      }
+      const originalPhoneNumber = body.phoneNumber ?? customer.phonePrimary;
+      const dialNumber = normalizeOutboundPhoneNumber(originalPhoneNumber);
+      const reason = error.message ?? "Asterisk originate failed";
+      const followUp = await runFailedOutboundFollowUp({
+        sessionId: session.id,
+        reason,
+        originalPhoneNumber,
+        dialNumber
+      });
+      if (session.callId) {
+        await prisma.call.update({
+          where: { id: session.callId },
+          data: { status: "TECHNICAL_ERROR", summary: `${reason}. Seguimiento SMS/WhatsApp generado.` }
+        });
+      }
+      return reply.status(200).send({
+        error: true,
+        status: "CALL_NOT_COMPLETED",
+        message: `Asterisk originate failed: ${reason}. Se genero seguimiento SMS/WhatsApp.`,
+        originalPhoneNumber,
+        dialNumber,
+        session,
+        followUp
+      });
+    }
+  });
+  app.post("/voice/sessions/:id/turn", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const body = z.object({ text: z.string().min(1) }).parse(request.body);
+    try {
+      return await processVoiceTurn({ sessionId: id, text: body.text });
+    } catch (error: any) {
+      throw new HttpError(404, error.message ?? "Voice turn failed");
+    }
+  });
+  app.post("/voice/sessions/:id/finish", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const body = z.object({ status: z.string().default("COMPLETED") }).parse(request.body ?? {});
+    return finishVoiceSession(id, body.status);
+  });
+  app.get("/voice/audiosocket/status", async () => ({
+    started: audioSocketState.started,
+    host: audioSocketState.host,
+    port: audioSocketState.port,
+    connections: audioSocketState.connections,
+    frames: audioSocketState.frames
+  }));
+  app.get("/voice/asterisk/status", checkAsteriskAmiStatus);
+  app.get("/voice/openai/status", checkOpenAiStatus);
+  app.get("/voice/providers/status", async () => getVoiceProviderStatus());
+  app.post("/voice/transcribe", async (request) => {
+    const body = z.object({
+      audioBase64: z.string().min(1),
+      mimeType: z.string().default("audio/wav"),
+      filename: z.string().optional(),
+      prompt: z.string().optional()
+    }).parse(request.body);
+    try {
+      return await transcribeAudioBase64(body);
+    } catch (error: any) {
+      throw new HttpError(502, error.message ?? "OpenAI transcription failed");
+    }
+  });
+  app.post("/voice/synthesize", async (request) => {
+    const body = z.object({
+      text: z.string().min(1),
+      voice: z.string().optional(),
+      responseFormat: z.enum(["mp3", "wav", "pcm"]).default("mp3"),
+      instructions: z.string().optional()
+    }).parse(request.body);
+    try {
+      return await synthesizeSpeech(body);
+    } catch (error: any) {
+      throw new HttpError(502, error.message ?? "OpenAI speech failed");
+    }
+  });
+  app.post("/integrations/chatwoot/test", async (request) => {
+    const body = z.object({
+      customerName: z.string().default("Cliente demo DIANA"),
+      phoneNumber: z.string().default(env.ASTERISK_ACCOUNT),
+      content: z.string().default("Prueba de conversacion DIANA desde dashboard."),
+      sourceId: z.string().optional()
+    }).parse(request.body ?? {});
+    return chatwootAdapter.createConversation(body);
+  });
+
+  app.post("/customers/import", async (request) => {
+    const body = z.object({ customers: z.array(z.record(z.any())).min(1) }).parse(request.body);
+    const created = await prisma.$transaction(
+      body.customers.map((customer) =>
+        prisma.customer.create({
+          data: {
+            externalId: customer.external_id,
+            dni: String(customer.dni),
+            fullName: String(customer.full_name),
+            birthDate: new Date(customer.birth_date),
+            phonePrimary: String(customer.phone_primary),
+            phoneSecondary: customer.phone_secondary,
+            phoneWhatsapp: customer.phone_whatsapp,
+            vehicleModel: customer.vehicle_model,
+            currentOverdueInstallments: Number(customer.current_overdue_installments ?? customer.delinquency_stage),
+            weeklyInstallmentAmount: String(customer.weekly_installment_amount),
+            totalOverdueAmount: String(customer.total_overdue_amount),
+            delinquencyStage: Number(customer.delinquency_stage),
+            lastPaymentDate: customer.last_payment_date ? new Date(customer.last_payment_date) : undefined,
+            brokenPromisesCount: Number(customer.broken_promises_count ?? 0),
+            trustVoteUsed: Boolean(customer.trust_vote_used ?? false),
+            doNotCall: Boolean(customer.do_not_call ?? false),
+            askedIfRobot: Boolean(customer.asked_if_robot ?? false)
+          }
+        })
+      )
+    );
+    return { imported: created.length };
+  });
+
+  app.post("/customers", async (request) => {
+    const body = z.object({
+      externalId: z.string().trim().optional(),
+      dni: z.string().trim().min(6).max(15),
+      fullName: z.string().trim().min(3),
+      birthDate: z.string().min(8),
+      phonePrimary: z.string().trim().min(7).max(15),
+      phoneSecondary: z.string().trim().optional(),
+      phoneWhatsapp: z.string().trim().optional(),
+      vehicleModel: z.string().trim().optional(),
+      currentOverdueInstallments: z.coerce.number().int().min(1),
+      weeklyInstallmentAmount: z.coerce.number().positive(),
+      totalOverdueAmount: z.coerce.number().positive().optional(),
+      delinquencyStage: z.coerce.number().int().min(1).max(4),
+      lastPaymentDate: z.string().optional(),
+      brokenPromisesCount: z.coerce.number().int().min(0).default(0),
+      trustVoteUsed: z.boolean().default(false),
+      doNotCall: z.boolean().default(false),
+      askedIfRobot: z.boolean().default(false),
+      contactStatus: z.string().trim().default("NUEVO"),
+      collectionStatus: z.string().trim().default("EN_MORA"),
+      nextAction: z.string().trim().optional()
+    }).parse(request.body);
+    const totalOverdueAmount = body.totalOverdueAmount ?? body.weeklyInstallmentAmount * body.currentOverdueInstallments;
+    const customer = await prisma.customer.create({
+      data: {
+        externalId: body.externalId || undefined,
+        dni: body.dni,
+        fullName: body.fullName,
+        birthDate: new Date(body.birthDate),
+        phonePrimary: body.phonePrimary,
+        phoneSecondary: body.phoneSecondary || undefined,
+        phoneWhatsapp: body.phoneWhatsapp || body.phonePrimary,
+        vehicleModel: body.vehicleModel || undefined,
+        currentOverdueInstallments: body.currentOverdueInstallments,
+        weeklyInstallmentAmount: String(body.weeklyInstallmentAmount),
+        totalOverdueAmount: String(totalOverdueAmount),
+        delinquencyStage: body.delinquencyStage,
+        lastPaymentDate: body.lastPaymentDate ? new Date(body.lastPaymentDate) : undefined,
+        brokenPromisesCount: body.brokenPromisesCount,
+        trustVoteUsed: body.trustVoteUsed,
+        doNotCall: body.doNotCall,
+        askedIfRobot: body.askedIfRobot,
+        contactStatus: body.contactStatus,
+        collectionStatus: body.collectionStatus,
+        nextAction: body.nextAction || (body.doNotCall ? "NO_LLAMAR_BOT" : body.askedIfRobot ? "HUMANO_OBLIGATORIO" : "LLAMAR")
+      }
+    });
+    await prisma.systemLog.create({
+      data: {
+        level: "info",
+        service: "customers",
+        traceId: `customer-${customer.id}`,
+        customerId: customer.id,
+        action: "CUSTOMER_CREATED",
+        message: `Moroso registrado: ${customer.fullName}`,
+        context: { dni: customer.dni, delinquencyStage: customer.delinquencyStage }
+      }
+    });
+    return customer;
+  });
+
+  app.get("/customers", async (request) => {
+    const query = z.object({ q: z.string().optional(), stage: z.coerce.number().optional() }).parse(request.query);
+    return prisma.customer.findMany({
+      where: {
+        delinquencyStage: query.stage,
+        OR: query.q
+          ? [{ fullName: { contains: query.q, mode: "insensitive" } }, { dni: { contains: query.q } }]
+          : undefined
+      },
+      orderBy: { createdAt: "desc" },
+      take: 100
+    });
+  });
+
+  app.get("/customers/:id", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const customer = await prisma.customer.findUnique({ where: { id } });
+    if (!customer) throw new HttpError(404, "Customer not found");
+    return customer;
+  });
+
+  app.patch("/customers/:id", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const body = z.record(z.any()).parse(request.body);
+    return prisma.customer.update({ where: { id }, data: body });
+  });
+
+  app.get("/customers/:id/timeline", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const [calls, promises, whatsapp, escalations] = await Promise.all([
+      prisma.call.findMany({ where: { customerId: id }, orderBy: { createdAt: "desc" } }),
+      prisma.paymentPromise.findMany({ where: { customerId: id }, orderBy: { createdAt: "desc" } }),
+      prisma.whatsappMessage.findMany({ where: { customerId: id }, orderBy: { createdAt: "desc" } }),
+      prisma.humanEscalation.findMany({ where: { customerId: id }, orderBy: { createdAt: "desc" } })
+    ]);
+    return { calls, promises, whatsapp, escalations };
+  });
+
+  app.post("/campaigns", async (request) => {
+    const body = z.object({
+      name: z.string(),
+      description: z.string().optional(),
+      stageFilter: z.coerce.number().int().min(1).max(4).optional(),
+      allowedStartTime: z.string().default("08:00"),
+      allowedEndTime: z.string().default("21:00"),
+      maxAttemptsPerDay: z.coerce.number().int().min(1).max(5).default(3),
+      maxAttemptsPerWeek: z.coerce.number().int().min(1).max(10).default(3),
+      concurrencyLimit: z.coerce.number().int().min(1).max(100).default(3),
+      speechMode: z.enum(["DOCUMENT_STRICT", "NAME_ONLY_DEMO"]).default("DOCUMENT_STRICT")
+    }).parse(request.body);
+    return prisma.campaign.create({ data: body });
+  });
+
+  app.post("/campaigns/from-filter", async (request) => {
+    const body = z.object({
+      name: z.string().trim().min(3),
+      description: z.string().trim().optional(),
+      stageFilter: z.coerce.number().int().min(1).max(4).optional(),
+      minOverdueInstallments: z.coerce.number().int().min(0).default(1),
+      maxOverdueInstallments: z.coerce.number().int().min(1).optional(),
+      includeBlocked: z.boolean().default(false),
+      allowedStartTime: z.string().default("08:00"),
+      allowedEndTime: z.string().default("21:00"),
+      maxAttemptsPerDay: z.coerce.number().int().min(1).max(5).default(3),
+      maxAttemptsPerWeek: z.coerce.number().int().min(1).max(10).default(3),
+      concurrencyLimit: z.coerce.number().int().min(1).max(100).default(3),
+      speechMode: z.enum(["DOCUMENT_STRICT", "NAME_ONLY_DEMO"]).default("DOCUMENT_STRICT"),
+      activate: z.boolean().default(true)
+    }).parse(request.body);
+
+    const overdueInstallmentsFilter: { gte: number; lte?: number } = { gte: body.minOverdueInstallments };
+    if (body.maxOverdueInstallments !== undefined) overdueInstallmentsFilter.lte = body.maxOverdueInstallments;
+
+    const customers = await prisma.customer.findMany({
+      where: {
+        delinquencyStage: body.stageFilter,
+        currentOverdueInstallments: overdueInstallmentsFilter,
+        ...(body.includeBlocked ? {} : { doNotCall: false, askedIfRobot: false }),
+        collectionStatus: { not: "CERRADO" }
+      },
+      orderBy: [{ delinquencyStage: "desc" }, { currentOverdueInstallments: "desc" }, { createdAt: "asc" }],
+      take: 500
+    });
+
+    const campaign = await prisma.campaign.create({
+      data: {
+        name: body.name,
+        description: body.description ?? `Lista generada por filtros: tramo ${body.stageFilter ?? "todos"}`,
+        stageFilter: body.stageFilter,
+        status: body.activate ? "ACTIVA" : "BORRADOR",
+        allowedStartTime: body.allowedStartTime,
+        allowedEndTime: body.allowedEndTime,
+        maxAttemptsPerDay: body.maxAttemptsPerDay,
+        maxAttemptsPerWeek: body.maxAttemptsPerWeek,
+        concurrencyLimit: body.concurrencyLimit,
+        speechMode: body.speechMode,
+        customers: {
+          create: customers.map((customer, index) => ({
+            customerId: customer.id,
+            status: customer.doNotCall || customer.askedIfRobot ? "EXCLUIDO" : "PENDIENTE",
+            excludedReason: customer.doNotCall ? "NO_LLAMAR_BOT" : customer.askedIfRobot ? "HUMANO_OBLIGATORIO" : undefined,
+            nextAttemptAt: index < 5 ? new Date() : new Date(Date.now() + Math.floor(index / 5) * 15 * 60_000)
+          }))
+        }
+      },
+      include: { customers: { include: { customer: true } }, _count: { select: { customers: true, calls: true } } }
+    });
+
+    await prisma.systemLog.create({
+      data: {
+        level: "info",
+        service: "campaigns",
+        traceId: `campaign-${campaign.id}`,
+        action: "CAMPAIGN_LIST_CREATED",
+        message: `Lista/campana creada con ${customers.length} clientes: ${campaign.name}`,
+        context: { stageFilter: body.stageFilter, minOverdueInstallments: body.minOverdueInstallments, maxOverdueInstallments: body.maxOverdueInstallments }
+      }
+    });
+
+    return { campaign, matchedCustomers: customers.length };
+  });
+
+  app.post("/campaigns/from-selection", async (request) => {
+    const body = z.object({
+      name: z.string().trim().min(3),
+      description: z.string().trim().optional(),
+      customerIds: z.array(z.string().uuid()).min(1).max(500),
+      allowedStartTime: z.string().default("08:00"),
+      allowedEndTime: z.string().default("21:00"),
+      maxAttemptsPerDay: z.coerce.number().int().min(1).max(5).default(3),
+      maxAttemptsPerWeek: z.coerce.number().int().min(1).max(10).default(5),
+      concurrencyLimit: z.coerce.number().int().min(1).max(100).default(3),
+      speechMode: z.enum(["DOCUMENT_STRICT", "NAME_ONLY_DEMO"]).default("DOCUMENT_STRICT"),
+      activate: z.boolean().default(true)
+    }).parse(request.body);
+
+    const customerIds = [...new Set(body.customerIds)];
+    const customers = await prisma.customer.findMany({
+      where: { id: { in: customerIds } },
+      orderBy: [{ delinquencyStage: "desc" }, { currentOverdueInstallments: "desc" }]
+    });
+    if (customers.length === 0) throw new HttpError(404, "No se encontraron los clientes seleccionados");
+
+    const campaign = await prisma.campaign.create({
+      data: {
+        name: body.name,
+        description: body.description ?? `Grupo creado con ${customers.length} clientes seleccionados`,
+        status: body.activate ? "ACTIVA" : "BORRADOR",
+        allowedStartTime: body.allowedStartTime,
+        allowedEndTime: body.allowedEndTime,
+        maxAttemptsPerDay: body.maxAttemptsPerDay,
+        maxAttemptsPerWeek: body.maxAttemptsPerWeek,
+        concurrencyLimit: body.concurrencyLimit,
+        speechMode: body.speechMode,
+        customers: {
+          create: customers.map((customer) => {
+            const excludedReason = customer.doNotCall
+              ? "NO_LLAMAR_BOT"
+              : customer.askedIfRobot
+                ? "HUMANO_OBLIGATORIO"
+                : null;
+            return {
+              customerId: customer.id,
+              status: excludedReason ? "EXCLUIDO" : "PENDIENTE",
+              excludedReason,
+              nextAttemptAt: excludedReason ? null : new Date()
+            };
+          })
+        }
+      },
+      include: { customers: { include: { customer: true } }, _count: { select: { customers: true, calls: true } } }
+    });
+
+    const excludedCustomers = customers.filter((customer) => customer.doNotCall || customer.askedIfRobot).length;
+    await prisma.systemLog.create({
+      data: {
+        level: "info",
+        service: "campaigns",
+        traceId: `campaign-${campaign.id}`,
+        action: "CAMPAIGN_SELECTION_CREATED",
+        message: `Campana creada desde seleccion con ${customers.length - excludedCustomers} clientes habilitados: ${campaign.name}`,
+        context: { requestedCustomers: customerIds.length, foundCustomers: customers.length, excludedCustomers }
+      }
+    });
+
+    return {
+      campaign,
+      requestedCustomers: customerIds.length,
+      foundCustomers: customers.length,
+      eligibleCustomers: customers.length - excludedCustomers,
+      excludedCustomers
+    };
+  });
+
+  app.get("/campaigns", async () =>
+    prisma.campaign.findMany({
+      orderBy: { createdAt: "desc" },
+      include: { _count: { select: { customers: true, calls: true } } }
+    })
+  );
+  app.get("/campaigns/:id", async (request) =>
+    prisma.campaign.findUnique({
+      where: z.object({ id: z.string().uuid() }).parse(request.params),
+      include: { customers: { include: { customer: true } }, calls: true }
+    })
+  );
+
+  app.post("/campaigns/:id/customers", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const body = z.object({ customerIds: z.array(z.string().uuid()) }).parse(request.body);
+    const rows = await prisma.$transaction(
+      body.customerIds.map((customerId) =>
+        prisma.campaignCustomer.upsert({
+          where: { campaignId_customerId: { campaignId: id, customerId } },
+          create: { campaignId: id, customerId },
+          update: { excludedReason: null }
+        })
+      )
+    );
+    return { added: rows.length };
+  });
+
+  app.get("/campaigns/:id/queue", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const rows = await prisma.campaignCustomer.findMany({
+      where: { campaignId: id },
+      orderBy: [{ status: "asc" }, { nextAttemptAt: "asc" }, { createdAt: "asc" }],
+      include: { customer: true, campaign: true },
+      take: 200
+    });
+    return rows;
+  });
+
+  async function dialReservedCampaignItem(campaign: any, item: any, timeoutMs: number) {
+    try {
+      const result = await originateCustomerAsteriskCall({
+        customerId: item.customerId,
+        phoneNumber: item.customer.phonePrimary,
+        timeoutMs,
+        retryAttempt: item.attemptsCount,
+        maxAttempts: campaign.maxAttemptsPerWeek,
+        requestedBy: "campaign-batch-dialer",
+        speechMode: campaign.speechMode === "NAME_ONLY_DEMO" ? "NAME_ONLY_DEMO" : "DOCUMENT_STRICT"
+      });
+      if (result.session.callId) {
+        await prisma.call.update({ where: { id: result.session.callId }, data: { campaignId: campaign.id } });
+      }
+      await prisma.campaignCustomer.update({ where: { id: item.id }, data: { status: "EN_CURSO", excludedReason: null } });
+      return {
+        ok: true,
+        customerId: item.customerId,
+        customerName: item.customer.fullName,
+        phoneNumber: item.customer.phonePrimary,
+        callId: result.session.callId,
+        sessionId: result.session.id,
+        originate: result.originate
+      };
+    } catch (error: any) {
+      await prisma.campaignCustomer.update({
+        where: { id: item.id },
+        data: { status: "REINTENTAR", excludedReason: error.message ?? "Originate failed" }
+      });
+      return {
+        ok: false,
+        customerId: item.customerId,
+        customerName: item.customer.fullName,
+        phoneNumber: item.customer.phonePrimary,
+        error: error.message ?? "Originate failed"
+      };
+    }
+  }
+
+  app.post("/campaigns/:id/dial-next", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const body = z.object({ dryRun: z.boolean().default(false), timeoutMs: z.coerce.number().default(45_000) }).parse(request.body ?? {});
+    const campaign = await prisma.campaign.findUnique({ where: { id } });
+    if (!campaign) throw new HttpError(404, "Campaign not found");
+    if (campaign.status !== "ACTIVA") throw new HttpError(409, "Campaign must be active before dialing");
+
+    const item = await prisma.campaignCustomer.findFirst({
+      where: {
+        campaignId: id,
+        status: { in: ["PENDIENTE", "REINTENTAR"] },
+        attemptsThisWeek: { lt: campaign.maxAttemptsPerWeek },
+        OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: new Date() } }],
+        customer: { doNotCall: false, askedIfRobot: false }
+      },
+      orderBy: [{ nextAttemptAt: "asc" }, { attemptsCount: "asc" }, { createdAt: "asc" }],
+      include: { customer: true }
+    });
+    if (!item) return { status: "EMPTY", message: "No hay clientes pendientes para llamar ahora." };
+
+    if (body.dryRun) return { status: "READY", campaign, item };
+
+    const updated = await prisma.campaignCustomer.update({
+      where: { id: item.id },
+      data: {
+        status: "LLAMANDO",
+        attemptsCount: { increment: 1 },
+        attemptsThisWeek: { increment: 1 },
+        lastAttemptAt: new Date(),
+        nextAttemptAt: new Date(Date.now() + 90 * 60_000)
+      },
+      include: { customer: true }
+    });
+
+    try {
+      const result = await originateCustomerAsteriskCall({
+        customerId: item.customerId,
+        phoneNumber: item.customer.phonePrimary,
+        timeoutMs: body.timeoutMs,
+        retryAttempt: updated.attemptsCount,
+        maxAttempts: campaign.maxAttemptsPerWeek,
+        requestedBy: "campaign-dialer",
+        speechMode: campaign.speechMode === "NAME_ONLY_DEMO" ? "NAME_ONLY_DEMO" : "DOCUMENT_STRICT"
+      });
+      if (result.session.callId) {
+        await prisma.call.update({ where: { id: result.session.callId }, data: { campaignId: id } });
+      }
+      await prisma.campaignCustomer.update({ where: { id: item.id }, data: { status: "EN_CURSO" } });
+      return { status: "DIALED", campaign, campaignCustomer: updated, session: result.session, originate: result.originate };
+    } catch (error: any) {
+      await prisma.campaignCustomer.update({
+        where: { id: item.id },
+        data: { status: "REINTENTAR", excludedReason: error.message ?? "Originate failed" }
+      });
+      throw error;
+    }
+  });
+
+  app.post("/campaigns/:id/dial-batch", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const body = z.object({
+      limit: z.coerce.number().int().min(1).max(100).optional(),
+      timeoutMs: z.coerce.number().int().min(5_000).max(120_000).default(45_000),
+      dryRun: z.boolean().default(false),
+      now: z.coerce.date().optional()
+    }).parse(request.body ?? {});
+    const campaign = await prisma.campaign.findUnique({ where: { id } });
+    if (!campaign) throw new HttpError(404, "Campaign not found");
+    if (campaign.status !== "ACTIVA") throw new HttpError(409, "Campaign must be active before dialing");
+
+    const requested = Math.min(body.limit ?? campaign.concurrencyLimit, campaign.concurrencyLimit, 100);
+    const now = body.dryRun && body.now ? body.now : new Date();
+    const limaParts = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/Lima",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    }).formatToParts(now);
+    const part = (type: string) => limaParts.find((value) => value.type === type)?.value ?? "";
+    const limaDate = `${part("year")}-${part("month")}-${part("day")}`;
+    const dayStart = new Date(`${limaDate}T05:00:00.000Z`);
+    const dayEnd = new Date(dayStart.getTime() + 86_400_000);
+    const limaTime = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "America/Lima",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false
+    }).format(now);
+    if (limaTime < campaign.allowedStartTime || limaTime >= campaign.allowedEndTime) {
+      throw new HttpError(409, `Campaign outside allowed hours ${campaign.allowedStartTime}-${campaign.allowedEndTime}`);
+    }
+
+    const [candidates, holidays] = await Promise.all([
+      prisma.campaignCustomer.findMany({
+        where: {
+          campaignId: id,
+          status: { in: ["PENDIENTE", "REINTENTAR"] },
+          attemptsThisWeek: { lt: campaign.maxAttemptsPerWeek },
+          OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }],
+          customer: { doNotCall: false, askedIfRobot: false }
+        },
+        orderBy: [{ nextAttemptAt: "asc" }, { attemptsCount: "asc" }, { createdAt: "asc" }],
+        include: { customer: true },
+        take: Math.min(requested * 4, 400)
+      }),
+      prisma.holiday.findMany({ where: { active: true }, select: { date: true } })
+    ]);
+
+    const holidayDates = (holidays ?? []).map((holiday: any) => holiday.date.toISOString().slice(0, 10));
+    const evaluated = await Promise.all((candidates ?? []).map(async (item: any) => {
+      const attemptsToday = Number(await prisma.call.count({
+        where: { campaignId: id, customerId: item.customerId, createdAt: { gte: dayStart, lt: dayEnd } }
+      }) ?? 0);
+      const policy = canDial({
+        now,
+        holidays: holidayDates,
+        doNotCall: item.customer.doNotCall,
+        askedIfRobot: item.customer.askedIfRobot,
+        attemptsToday,
+        attemptsThisWeek: item.attemptsThisWeek,
+        maxAttemptsPerDay: campaign.maxAttemptsPerDay,
+        maxAttemptsPerWeek: campaign.maxAttemptsPerWeek
+      });
+      return { item, policy, attemptsToday };
+    }));
+    const eligible = evaluated.filter((row) => row.policy.allowed).slice(0, requested);
+    if (body.dryRun) {
+      return {
+        status: eligible.length ? "READY" : "EMPTY",
+        requested,
+        eligible: eligible.map((row) => ({ ...row.item, attemptsToday: row.attemptsToday })),
+        excluded: evaluated.filter((row) => !row.policy.allowed).map((row) => ({ customerId: row.item.customerId, reason: row.policy.reason }))
+      };
+    }
+    if (!eligible.length) return { status: "EMPTY", requested, started: 0, message: "No hay clientes elegibles para llamar ahora." };
+
+    const reserved = await Promise.all(eligible.map(({ item }) => prisma.campaignCustomer.update({
+      where: { id: item.id },
+      data: {
+        status: "LLAMANDO",
+        attemptsCount: { increment: 1 },
+        attemptsThisWeek: { increment: 1 },
+        lastAttemptAt: now,
+        nextAttemptAt: new Date(now.getTime() + 90 * 60_000)
+      },
+      include: { customer: true }
+    })));
+    const startedAt = new Date();
+    const results = await Promise.all(reserved.map((item) => dialReservedCampaignItem(campaign, item, body.timeoutMs)));
+    return {
+      status: results.some((result) => result.ok) ? "DIALED" : "FAILED",
+      requested,
+      started: results.length,
+      succeeded: results.filter((result) => result.ok).length,
+      failed: results.filter((result) => !result.ok).length,
+      startedAt,
+      finishedAt: new Date(),
+      speechMode: campaign.speechMode,
+      results
+    };
+  });
+
+  app.post("/campaigns/:id/start", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    return prisma.campaign.update({ where: { id }, data: { status: "ACTIVA" } });
+  });
+  app.post("/campaigns/:id/pause", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    return prisma.campaign.update({ where: { id }, data: { status: "PAUSADA" } });
+  });
+  app.post("/campaigns/:id/stop", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    return prisma.campaign.update({ where: { id }, data: { status: "FINALIZADA" } });
+  });
+  app.get("/campaigns/:id/performance", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const calls = await prisma.call.groupBy({ by: ["callResult"], where: { campaignId: id }, _count: true });
+    return { calls };
+  });
+
+  app.get("/dialer/queue", async () => {
+    const [rows, statusCounts] = await Promise.all([
+      prisma.campaignCustomer.findMany({
+        where: { campaign: { status: "ACTIVA" } },
+        orderBy: [{ nextAttemptAt: "asc" }, { createdAt: "asc" }],
+        include: { customer: true, campaign: true },
+        take: 100
+      }),
+      prisma.campaignCustomer.groupBy({ by: ["status"], where: { campaign: { status: "ACTIVA" } }, _count: true })
+    ]);
+    return { rows, statusCounts };
+  });
+
+  app.post("/calls/outbound", async (request) => {
+    const body = z.object({ customerId: z.string().uuid(), campaignId: z.string().uuid().optional(), phoneCalled: z.string().optional() }).parse(request.body);
+    const customer = await prisma.customer.findUnique({ where: { id: body.customerId } });
+    if (!customer) throw new HttpError(404, "Customer not found");
+    if (customer.doNotCall || customer.askedIfRobot) throw new HttpError(409, "Customer must not be called by bot");
+    const prompt = buildRetellPrompt({
+      ...customer,
+      weeklyInstallmentAmount: customer.weeklyInstallmentAmount.toString(),
+      totalOverdueAmount: customer.totalOverdueAmount.toString()
+    });
+    return retellAdapter.createOutboundCall({
+      customerId: customer.id,
+      campaignId: body.campaignId,
+      phoneCalled: body.phoneCalled ?? customer.phonePrimary,
+      prompt,
+      traceId: request.traceId
+    });
+  });
+
+  app.get("/calls", async () => prisma.call.findMany({ orderBy: { createdAt: "desc" }, take: 100, include: { customer: true, promises: true, whatsappMessages: true, humanEscalations: true } }));
+  app.get("/calls/:id", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const call = await prisma.call.findUnique({ where: { id }, include: { customer: true } });
+    if (!call) throw new HttpError(404, "Call not found");
+    return { ...call, customer: { ...call.customer, dni: maskDni(call.customer.dni), phonePrimary: maskPhone(call.customer.phonePrimary) } };
+  });
+  app.get("/calls/:id/transcript", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    return prisma.callTurn.findMany({ where: { callId: id }, orderBy: { createdAt: "asc" } });
+  });
+  app.get("/calls/:id/events", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    return prisma.callEvent.findMany({ where: { callId: id }, orderBy: { receivedAt: "asc" } });
+  });
+  app.get("/calls/:id/debug", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const call = await prisma.call.findUnique({ where: { id } });
+    if (!call?.debugTraceId) return { call };
+    const logs = await prisma.systemLog.findMany({ where: { traceId: call.debugTraceId }, orderBy: { createdAt: "asc" } });
+    return { call, logs };
+  });
+
+  app.post("/webhooks/retell", async (request, reply) => {
+    retellAdapter.validateWebhook(request.headers, request.body);
+    const payload: any = request.body;
+    const mapped = retellAdapter.mapRetellEventToInternalEvent(payload);
+    const idempotencyKey = payload.event_id ?? retellAdapter.idempotencyKey(payload);
+    const existing = await prisma.callEvent.findUnique({ where: { idempotencyKey } });
+    if (existing) return reply.send({ duplicate: true, eventId: existing.id });
+    const call = mapped.retellCallId ? await prisma.call.findUnique({ where: { retellCallId: mapped.retellCallId } }) : null;
+    const event = await prisma.callEvent.create({
+      data: {
+        callId: call?.id,
+        retellCallId: mapped.retellCallId,
+        eventType: mapped.eventType,
+        eventPayload: payload,
+        idempotencyKey,
+        processingStatus: "PROCESSED",
+        processedAt: new Date()
+      }
+    });
+    if (call) {
+      await prisma.call.update({
+        where: { id: call.id },
+        data: {
+          status: mapped.status ?? call.status,
+          transcript: payload.transcript ?? call.transcript,
+          recordingUrl: payload.recording_url ?? call.recordingUrl,
+          summary: payload.summary ?? call.summary,
+          detectedIntent: payload.analysis?.intent ?? call.detectedIntent,
+          detectedProfile: payload.analysis?.profile ?? call.detectedProfile,
+          callResult: payload.analysis?.result ?? call.callResult,
+          retellRawPayload: payload
+        }
+      });
+    }
+    return { processed: true, eventId: event.id };
+  });
+
+  app.post("/retell/functions/validate-identity", async (request) => {
+    const body = z.object({ customerId: z.string().uuid(), birthDate: z.string() }).parse(request.body);
+    const customer = await prisma.customer.findUnique({ where: { id: body.customerId } });
+    if (!customer) throw new HttpError(404, "Customer not found");
+    return { validated: validateIdentity(customer, body.birthDate) };
+  });
+
+  app.post("/retell/functions/register-promise", async (request) => {
+    const body = z.object({ customerId: z.string().uuid(), callId: z.string().uuid().optional(), amount: z.coerce.number(), promisedDate: z.string() }).parse(request.body);
+    return prisma.paymentPromise.create({
+      data: { customerId: body.customerId, callId: body.callId, amount: String(body.amount), promisedDate: new Date(body.promisedDate), status: "PENDIENTE" }
+    });
+  });
+  app.post("/retell/functions/register-payment-claim", async (request) => {
+    const body = z.object({ customerId: z.string().uuid(), callId: z.string().uuid(), notes: z.string().optional() }).parse(request.body);
+    return prisma.paymentClaim.create({ data: { customerId: body.customerId, callId: body.callId, claimDate: new Date(), status: "PENDIENTE_COMPROBANTE", notes: body.notes } });
+  });
+  app.post("/retell/functions/do-not-call", async (request) => {
+    const body = z.object({ customerId: z.string().uuid(), callId: z.string().uuid().optional() }).parse(request.body);
+    await prisma.customer.update({ where: { id: body.customerId }, data: { doNotCall: true, nextAction: "NO_LLAMAR_BOT" } });
+    if (body.callId) await prisma.call.update({ where: { id: body.callId }, data: { doNotCallRequested: true, callResult: "DO_NOT_CALL" } });
+    return { ok: true };
+  });
+  app.post("/retell/functions/escalate-human", async (request) => {
+    const body = z.object({ customerId: z.string().uuid(), callId: z.string().uuid().optional(), reason: z.string(), priority: z.string().default("MEDIA") }).parse(request.body);
+    return prisma.humanEscalation.create({ data: { customerId: body.customerId, callId: body.callId, reason: body.reason, priority: body.priority, status: "ABIERTA" } });
+  });
+  app.post("/retell/functions/send-whatsapp", async (request) => {
+    const body = z.object({ customerId: z.string().uuid(), callId: z.string().uuid().optional(), phoneTo: z.string(), templateName: z.string(), payload: z.record(z.any()).default({}) }).parse(request.body);
+    return whatsappAdapter.send({ ...body, templateName: body.templateName as WhatsappTemplate });
+  });
+  app.post("/retell/functions/send-sms", async (request) => {
+    const body = z.object({ customerId: z.string().uuid(), callId: z.string().uuid().optional(), phoneTo: z.string(), templateName: z.string(), payload: z.record(z.any()).default({}) }).parse(request.body);
+    return smsAdapter.send({ ...body, traceId: request.traceId });
+  });
+  app.post("/retell/functions/update-whatsapp-phone", async (request) => {
+    const body = z.object({ customerId: z.string().uuid(), phoneWhatsapp: z.string() }).parse(request.body);
+    return prisma.customer.update({ where: { id: body.customerId }, data: { phoneWhatsapp: body.phoneWhatsapp } });
+  });
+  app.post("/retell/functions/register-non-payment-reason", async (request) => {
+    const body = z.object({ callId: z.string().uuid(), reason: z.string() }).parse(request.body);
+    return prisma.call.update({ where: { id: body.callId }, data: { nonPaymentReason: body.reason } });
+  });
+  app.post("/retell/functions/get-payment-link", async (request) => {
+    const body = z.object({ customerId: z.string().uuid() }).parse(request.body);
+    return { url: `https://pagos.globalgo.example/customer/${body.customerId}`, requiresProof: false };
+  });
+
+  app.get("/demo/scenarios", async () => ({
+    scenarios: [
+      { id: "payment_promise", label: "Promesa de pago", intent: "PROMETE_PAGAR", result: "PAYMENT_PROMISE" },
+      { id: "payment_live", label: "Pago en vivo", intent: "PAGA_AHORA", result: "PAYMENT_LIVE" },
+      { id: "already_paid", label: "Ya pago sin comprobante", intent: "YA_PAGO", result: "CLAIMED_ALREADY_PAID" },
+      { id: "human_escalation", label: "Derivar a humano", intent: "SOLICITA_HUMANO", result: "ESCALATED_HUMAN" },
+      { id: "asked_robot", label: "Pregunta si es robot", intent: "PREGUNTA_ROBOT", result: "ESCALATED_HUMAN" },
+      { id: "do_not_call", label: "No llamar mas", intent: "NO_LLAMAR", result: "DO_NOT_CALL" },
+      { id: "hostile", label: "Hostil", intent: "HOSTIL", result: "HOSTILE" },
+      { id: "no_answer", label: "No contesta", intent: "SILENCIO", result: "NO_ANSWER" }
+    ]
+  }));
+
+  app.post("/demo/run-scenario", async (request) => {
+    const body = z.object({
+      customerId: z.string().uuid(),
+      campaignId: z.string().uuid().optional(),
+      scenario: z.enum(["payment_promise", "payment_live", "already_paid", "human_escalation", "asked_robot", "do_not_call", "hostile", "no_answer"])
+    }).parse(request.body);
+    const customer = await prisma.customer.findUnique({ where: { id: body.customerId } });
+    if (!customer) throw new HttpError(404, "Customer not found");
+
+    const profileByScenario: Record<typeof body.scenario, string> = {
+      payment_promise: "NEGOCIADOR",
+      payment_live: "COOPERATIVO",
+      already_paid: "YA_PAGO",
+      human_escalation: "EVASIVO",
+      asked_robot: "EVASIVO",
+      do_not_call: "HOSTIL",
+      hostile: "HOSTIL",
+      no_answer: "EVASIVO"
+    };
+    const intentByScenario: Record<typeof body.scenario, string> = {
+      payment_promise: "PROMETE_PAGAR",
+      payment_live: "PAGA_AHORA",
+      already_paid: "YA_PAGO",
+      human_escalation: customer.delinquencyStage >= 3 ? "SIN_TRABAJO" : "SOLICITA_HUMANO",
+      asked_robot: "PREGUNTA_ROBOT",
+      do_not_call: "NO_LLAMAR",
+      hostile: "HOSTIL",
+      no_answer: "SILENCIO"
+    };
+    const resultByScenario: Record<typeof body.scenario, string> = {
+      payment_promise: "PAYMENT_PROMISE",
+      payment_live: "PAYMENT_LIVE",
+      already_paid: "CLAIMED_ALREADY_PAID",
+      human_escalation: "ESCALATED_HUMAN",
+      asked_robot: "ESCALATED_HUMAN",
+      do_not_call: "DO_NOT_CALL",
+      hostile: "HOSTILE",
+      no_answer: "NO_ANSWER"
+    };
+
+    const traceId = `demo-${randomUUID()}`;
+    const duration = body.scenario === "no_answer" ? 0 : body.scenario === "hostile" || body.scenario === "do_not_call" ? 34 : 116;
+    const status = body.scenario === "no_answer" ? "NO_ANSWER" : "COMPLETED";
+    const result = resultByScenario[body.scenario];
+    const intent = intentByScenario[body.scenario];
+    const profile = profileByScenario[body.scenario];
+    const firstName = customer.fullName.split(" ")[0];
+    const summary = `Demo ${body.scenario}: ${firstName} genero resultado ${result} con intencion ${intent}.`;
+
+    const call = await prisma.call.create({
+      data: {
+        retellCallId: `retell_demo_live_${randomUUID()}`,
+        campaignId: body.campaignId,
+        customerId: customer.id,
+        phoneCalled: customer.phonePrimary,
+        status,
+        startedAt: duration > 0 ? new Date() : null,
+        endedAt: duration > 0 ? new Date(Date.now() + duration * 1000) : null,
+        durationSeconds: duration,
+        callResult: result,
+        identityValidationStatus: duration > 0 ? "VALIDATED" : null,
+        detectedProfile: profile,
+        detectedIntent: intent,
+        nonPaymentReason: intent === "SIN_TRABAJO" ? "Cliente indica perdida temporal de trabajo" : intent === "YA_PAGO" ? "Cliente afirma que pago y falta voucher" : null,
+        livePaymentDone: body.scenario === "payment_live",
+        livePaymentAmount: body.scenario === "payment_live" ? customer.weeklyInstallmentAmount : undefined,
+        proofRequested: ["payment_promise", "already_paid"].includes(body.scenario),
+        proofPhone: ["payment_promise", "already_paid"].includes(body.scenario) ? "999-999-999" : null,
+        transferredToHuman: ["human_escalation", "asked_robot"].includes(body.scenario),
+        doNotCallRequested: body.scenario === "do_not_call",
+        askedIfRobot: body.scenario === "asked_robot",
+        emotionalState: profile === "HOSTIL" ? "HOSTIL" : "COOPERATIVO",
+        hangupType: duration === 0 ? null : duration < 60 ? "EARLY" : "LATE",
+        nextAction: result === "PAYMENT_PROMISE" ? "RECORDAR_PROMESA" : result === "ESCALATED_HUMAN" ? "GESTOR_HUMANO" : result === "CLAIMED_ALREADY_PAID" ? "ESPERAR_COMPROBANTE" : null,
+        recordingUrl: duration > 0 ? `https://storage.globalgo.local/recordings/${traceId}.mp3` : null,
+        transcript: duration > 0 ? `DIANA: Hola ${firstName}, te llamo de Global Go. Cliente: Si, dime. DIANA valida identidad y ejecuta flujo ${body.scenario}.` : null,
+        summary,
+        retellRawPayload: { mode: "demo", scenario: body.scenario, trace_id: traceId },
+        debugTraceId: traceId
+      }
+    });
+
+    if (duration > 0) {
+      await prisma.callTurn.createMany({
+        data: [
+          { callId: call.id, speaker: "DIANA", message: `Hola ${firstName}, te llamo de Global Go. Mira, queria revisar algo contigo.`, timestampMs: 0 },
+          { callId: call.id, speaker: "CUSTOMER", message: body.scenario === "already_paid" ? "Yo ya pague por Yape." : "Si, dime.", timestampMs: 2800, intentDetected: intent, confidence: "0.9200" },
+          { callId: call.id, speaker: "DIANA", message: "Antes de mencionar cuotas, confirmo tu fecha de nacimiento.", timestampMs: 5500 },
+          { callId: call.id, speaker: "DIANA", message: summary, timestampMs: 8800, intentDetected: intent, confidence: "0.9400" }
+        ]
+      });
+    }
+
+    await prisma.callEvent.create({
+      data: {
+        callId: call.id,
+        retellCallId: call.retellCallId,
+        eventType: body.scenario === "no_answer" ? "call_no_answer" : "call_analyzed",
+        eventPayload: { scenario: body.scenario, result, intent, profile, debug_trace_id: traceId },
+        idempotencyKey: `demo-${call.id}`,
+        processedAt: new Date(),
+        processingStatus: "PROCESSED"
+      }
+    });
+
+    let promise = null;
+    let claim = null;
+    let escalation = null;
+    let whatsapp = null;
+
+    if (body.scenario === "payment_promise") {
+      promise = await prisma.paymentPromise.create({
+        data: {
+          customerId: customer.id,
+          callId: call.id,
+          amount: customer.weeklyInstallmentAmount,
+          promisedDate: new Date(Date.now() + 2 * 86_400_000),
+          status: "PENDIENTE",
+          notes: customer.brokenPromisesCount >= 2 && !customer.trustVoteUsed ? "Voto de confianza aplicado en demo" : "Promesa demo maximo 48 horas"
+        }
+      });
+      whatsapp = await whatsappAdapter.send({
+        customerId: customer.id,
+        callId: call.id,
+        promiseId: promise.id,
+        phoneTo: customer.phoneWhatsapp ?? customer.phonePrimary,
+        templateName: "POST_LLAMADA_PROMESA",
+        payload: { amount: customer.weeklyInstallmentAmount.toString(), promisedDate: promise.promisedDate.toISOString().slice(0, 10) }
+      });
+    }
+
+    if (body.scenario === "payment_live") {
+      whatsapp = await whatsappAdapter.send({
+        customerId: customer.id,
+        callId: call.id,
+        phoneTo: customer.phoneWhatsapp ?? customer.phonePrimary,
+        templateName: "POST_LLAMADA_PAGO",
+        payload: { amount: customer.weeklyInstallmentAmount.toString(), channel: "WEB_TARJETA" }
+      });
+    }
+
+    if (body.scenario === "already_paid") {
+      claim = await prisma.paymentClaim.create({
+        data: { customerId: customer.id, callId: call.id, claimDate: new Date(), status: "PENDIENTE_COMPROBANTE", notes: "Demo: cliente afirma pago, falta comprobante." }
+      });
+      whatsapp = await whatsappAdapter.send({
+        customerId: customer.id,
+        callId: call.id,
+        phoneTo: customer.phoneWhatsapp ?? customer.phonePrimary,
+        templateName: "YA_PAGO_SIN_COMPROBANTE",
+        payload: { proofPhone: "999-999-999" }
+      });
+    }
+
+    if (["human_escalation", "asked_robot", "hostile"].includes(body.scenario)) {
+      escalation = await prisma.humanEscalation.create({
+        data: {
+          customerId: customer.id,
+          callId: call.id,
+          reason: body.scenario === "asked_robot" ? "PREGUNTA_ROBOT" : body.scenario === "hostile" ? "HOSTIL" : "DERIVACION_HUMANA",
+          priority: customer.delinquencyStage >= 3 || body.scenario === "asked_robot" ? "ALTA" : "MEDIA",
+          status: "ABIERTA",
+          scheduledAt: new Date(Date.now() + 86_400_000),
+          preferredChannel: "TELEFONO",
+          notes: summary
+        }
+      });
+    }
+
+    if (body.scenario === "do_not_call") {
+      await prisma.customer.update({ where: { id: customer.id }, data: { doNotCall: true, nextAction: "NO_LLAMAR_BOT", contactStatus: "NO_LLAMAR" } });
+    }
+    if (body.scenario === "asked_robot") {
+      await prisma.customer.update({ where: { id: customer.id }, data: { askedIfRobot: true, nextAction: "HUMANO_OBLIGATORIO", contactStatus: "ROBOT" } });
+    }
+
+    await prisma.outboxEvent.create({
+      data: { eventType: `DEMO_${result}`, payload: { debug_trace_id: traceId, callId: call.id, customerId: customer.id }, status: "PROCESSED", processedAt: new Date() }
+    });
+    await prisma.systemLog.create({
+      data: {
+        level: body.scenario === "hostile" ? "warn" : "info",
+        service: "demo",
+        traceId,
+        customerId: customer.id,
+        callId: call.id,
+        retellCallId: call.retellCallId,
+        action: "DEMO_SCENARIO_RUN",
+        message: summary,
+        context: { scenario: body.scenario, result, intent, profile }
+      }
+    });
+
+    return { traceId, call, promise, claim, escalation, whatsapp };
+  });
+
+  app.get("/promises", async () => prisma.paymentPromise.findMany({ orderBy: { createdAt: "desc" }, take: 100, include: { customer: true, call: true } }));
+  app.patch("/promises/:id/fulfilled", async (request) => prisma.paymentPromise.update({ where: z.object({ id: z.string().uuid() }).parse(request.params), data: { status: "CUMPLIDA", fulfilledAt: new Date() } }));
+  app.patch("/promises/:id/broken", async (request) => prisma.paymentPromise.update({ where: z.object({ id: z.string().uuid() }).parse(request.params), data: { status: "INCUMPLIDA", brokenAt: new Date() } }));
+
+  app.get("/payment-claims", async () => prisma.paymentClaim.findMany({ orderBy: { createdAt: "desc" }, take: 100, include: { customer: true, call: true } }));
+  app.get("/whatsapp-messages", async () => prisma.whatsappMessage.findMany({ orderBy: { createdAt: "desc" }, take: 100, include: { customer: true, call: true, promise: true } }));
+  app.get("/escalations", async () => prisma.humanEscalation.findMany({ orderBy: { createdAt: "desc" }, take: 100, include: { customer: true, call: true } }));
+  app.patch("/escalations/:id/status", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const body = z.object({ status: z.string(), assignedTo: z.string().uuid().optional(), notes: z.string().optional() }).parse(request.body);
+    return prisma.humanEscalation.update({ where: { id }, data: body });
+  });
+  app.get("/quality/reviews", async () => prisma.qualityReview.findMany({ orderBy: { createdAt: "desc" }, take: 100, include: { call: { include: { customer: true } }, reviewer: true } }));
+  app.post("/quality/reviews", async (request) => {
+    const body = z.object({
+      callId: z.string().uuid(),
+      reviewerId: z.string().uuid(),
+      score: z.coerce.number(),
+      soundedHuman: z.boolean(),
+      legalComplianceOk: z.boolean(),
+      identityValidationOk: z.boolean(),
+      notes: z.string().optional()
+    }).parse(request.body);
+    return prisma.qualityReview.create({ data: { ...body, score: String(body.score) } });
+  });
+  app.get("/logs/system", async () => prisma.systemLog.findMany({ orderBy: { createdAt: "desc" }, take: 200 }));
+  app.get("/outbox", async () => prisma.outboxEvent.findMany({ orderBy: { createdAt: "desc" }, take: 100 }));
+  app.get("/settings/holidays", async () => prisma.holiday.findMany({ orderBy: { date: "asc" } }));
+  app.post("/settings/holidays", async (request) => {
+    const body = z.object({ date: z.string(), name: z.string(), active: z.boolean().default(true) }).parse(request.body);
+    return prisma.holiday.create({ data: { date: new Date(body.date), name: body.name, active: body.active } });
+  });
+
+  app.get("/dashboard/summary", dashboardSummary);
+  app.get("/dashboard/operations", dashboardSummary);
+  app.get("/dashboard/collections", dashboardSummary);
+  app.get("/dashboard/quality", dashboardSummary);
+  app.get("/dashboard/errors", async () => prisma.systemLog.findMany({ where: { level: { in: ["error", "fatal"] } }, orderBy: { createdAt: "desc" }, take: 100 }));
+  app.get("/dashboard/calls", async () => prisma.call.findMany({ orderBy: { createdAt: "desc" }, take: 100, include: { customer: true, promises: true, whatsappMessages: true, humanEscalations: true, paymentClaims: true } }));
+  app.get("/dashboard/promises", async () => prisma.paymentPromise.findMany({ orderBy: { createdAt: "desc" }, take: 100 }));
+  app.get("/dashboard/export/calls.csv", async (_request, reply) => {
+    const calls = await prisma.call.findMany({ orderBy: { createdAt: "desc" }, take: 1000 });
+    const rows = ["id,retell_call_id,status,result,intent,profile,created_at"].concat(
+      calls.map((c: Call) => [c.id, c.retellCallId, c.status, c.callResult, c.detectedIntent, c.detectedProfile, c.createdAt.toISOString()].map((v) => `"${v ?? ""}"`).join(","))
+    );
+    return reply.header("content-type", "text/csv").send(rows.join("\n"));
+  });
+
+  app.get("/debug/trace/:traceId", async (request) => {
+    const { traceId } = z.object({ traceId: z.string() }).parse(request.params);
+    const [logs, calls, events, outbox] = await Promise.all([
+      prisma.systemLog.findMany({ where: { traceId }, orderBy: { createdAt: "asc" } }),
+      prisma.call.findMany({ where: { debugTraceId: traceId }, orderBy: { createdAt: "asc" } }),
+      prisma.callEvent.findMany({ where: { eventPayload: { path: ["debug_trace_id"], equals: traceId } }, orderBy: { receivedAt: "asc" } }),
+      prisma.outboxEvent.findMany({ where: { payload: { path: ["debug_trace_id"], equals: traceId } }, orderBy: { createdAt: "asc" } })
+    ]);
+    return { traceId, logs, calls, events, outbox };
+  });
+  app.get("/health", async () => ({ status: "ok" }));
+  app.get("/ready", async () => {
+    await prisma.$queryRaw`select 1`;
+    return { status: "ready" };
+  });
+
+  return app;
+}

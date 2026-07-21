@@ -1,0 +1,11 @@
+[modules]
+autoload=yes
+
+; The stock sample configs reference optional custom CDR/CEL modules that are
+; not needed for DIANA and emit startup errors when their sample files are empty.
+noload => cdr_custom.so
+noload => cdr_sqlite3_custom.so
+noload => cel_custom.so
+noload => cel_sqlite3_custom.so
+noload => res_hep_rtcp.so
+noload => res_hep_pjsip.so

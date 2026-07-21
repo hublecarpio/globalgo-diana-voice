@@ -1,0 +1,25 @@
+[general]
+static=yes
+writeprotect=no
+clearglobalvars=no
+
+[globals]
+DIANA_AUDIOSOCKET_TARGET=${ASTERISK_AUDIOSOCKET_TARGET}
+
+[from-provider]
+exten => _X.,1,NoOp(Inbound DIANA call from provider)
+ same => n,Answer()
+ same => n,Set(DIANA_AUDIO_UUID=${UUID()})
+ same => n,AudioSocket(${DIANA_AUDIO_UUID},${DIANA_AUDIOSOCKET_TARGET})
+ same => n,Hangup()
+
+exten => s,1,NoOp(Inbound DIANA call)
+ same => n,Answer()
+ same => n,Set(DIANA_AUDIO_UUID=${UUID()})
+ same => n,AudioSocket(${DIANA_AUDIO_UUID},${DIANA_AUDIOSOCKET_TARGET})
+ same => n,Hangup()
+
+[diana-local]
+exten => _X.,1,NoOp(Outbound DIANA fallback dialplan)
+ same => n,Dial(PJSIP/${EXTEN}@${ASTERISK_TRUNK_ENDPOINT},45)
+ same => n,Hangup()

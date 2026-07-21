@@ -1,0 +1,62 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: diana
+      POSTGRES_PASSWORD: diana
+      POSTGRES_DB: diana
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+  api:
+    build: .
+    depends_on:
+      - postgres
+      - redis
+      - asterisk
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      SEED_ON_START: "false"
+      ASTERISK_AMI_HOST: asterisk
+      ASTERISK_AUDIOSOCKET_TARGET: api:9092
+    ports:
+      - "3000:3000"
+      - "9092:9092"
+  asterisk:
+    build: ./asterisk
+    env_file:
+      - .env
+    environment:
+      ASTERISK_AUDIOSOCKET_TARGET: api:9092
+      ASTERISK_ALIAS: ${ASTERISK_ALIAS:-GINA2}
+      ASTERISK_ACCOUNT: ${ASTERISK_ACCOUNT:-51904341408}
+      ASTERISK_URI: ${ASTERISK_URI:-ia.conecta-bit.com}
+      ASTERISK_AMI_USERNAME: ${ASTERISK_AMI_USERNAME:-diana}
+      ASTERISK_AMI_PASSWORD: ${ASTERISK_AMI_PASSWORD:-diana-ami-secret}
+      ASTERISK_TRUNK_ENDPOINT: ${ASTERISK_TRUNK_ENDPOINT:-globalgo-trunk}
+      ASTERISK_CALLER_ID: ${ASTERISK_CALLER_ID:-51904341408}
+      ASTERISK_PASSWORD_SECRET: ${ASTERISK_PASSWORD_SECRET:-ASTERISK_SIP_PASSWORD}
+      ASTERISK_EXTERNAL_IP: ${ASTERISK_EXTERNAL_IP:-}
+      ASTERISK_LOCAL_NET: ${ASTERISK_LOCAL_NET:-172.16.0.0/12}
+    ports:
+      - "5060:5060/udp"
+      - "5060:5060/tcp"
+      - "10000-10100:10000-10100/udp"
+  dashboard:
+    build:
+      context: ./dashboard
+      args:
+        VITE_API_URL: http://localhost:3000
+    depends_on:
+      - api
+    ports:
+      - "5173:80"
+volumes:
+  postgres-data:
