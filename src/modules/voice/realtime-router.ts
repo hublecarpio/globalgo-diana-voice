@@ -20,7 +20,7 @@ import type {
 import type { RealtimeToolResult } from "./realtime-tools.js";
 // Modulos de los Agentes E y F (contratos en script.types.ts / flow.types.ts).
 import { FlowEngine, parsePromiseDate } from "./flow-engine.js";
-import { prismaScriptRepository, renderTextToPcm } from "../scripts/script.service.js";
+import { applyScriptVars, prismaScriptRepository, renderTextToPcm } from "../scripts/script.service.js";
 
 export const CLASSIFIER_TOOL_NAME = "clasificar";
 const MAX_ACTION_DEPTH = 4;
@@ -382,7 +382,7 @@ export function buildRouterInstructions(session: any): string {
     "- TITULAR_NO: niega ser el titular o contesta un tercero. Ej: 'no, él no está', 'soy su esposa', 'número equivocado'.",
     "- ALO_REPITE: 'aló', 'aló aló', 'hola?', 'no te escucho', '¿me escuchas?', 'repite por favor', 'se entrecorta'.",
     "- QUIEN_ERES: '¿quién habla?', '¿quién eres?', '¿de dónde llamas?', '¿de qué empresa me llamas?'.",
-    "- FECHA_NACIMIENTO: dice una fecha de nacimiento. slots: { \"fecha\": la fecha TAL CUAL la dijo, ej 'doce de mayo del noventa y dos' }.",
+    "- FECHA_NACIMIENTO: dice una fecha de nacimiento. slots: { \"fecha\": NORMALIZADA a digitos dd/mm/yyyy (convierte palabras a numeros: 'diez de octubre mil novecientos setenta y cuatro' -> '10/10/1974'; 'del noventa y dos' -> anno 1992) }.",
     "- SABE_PAGAR_SI: sí sabe cómo o dónde pagar su cuota. Ej: 'sí, ya sé, por Yape nomás'.",
     "- SABE_PAGAR_NO: no sabe cómo, dónde o cuánto pagar. Ej: 'no sé dónde se paga eso'.",
     "- PAGA_AHORA: va a pagar en este momento, durante la llamada. Ej: 'ya, ahorita lo hago', 'espérame que abro mi app'.",
@@ -564,7 +564,8 @@ export async function applyFlowActions(
           spoke = true;
           await deps.markUsed(deps.customerId, action.key, resolved.block.variant).catch((error) =>
             deps.log.warn({ error, key: action.key }, "flow: markUsed fallo"));
-          await deps.persistDianaText(resolved.block.text);
+          // Persistir el texto MATERIALIZADO (lo que realmente se dijo), no la plantilla.
+          await deps.persistDianaText(applyScriptVars(resolved.block.text, deps.vars ?? {}));
           break;
         }
         // FALLBACK: sin audio renderizado → sintetizar el texto del bloque.

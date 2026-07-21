@@ -430,3 +430,21 @@ describe("birthDateMatches formatos hablados", () => {
     expect(birthDateMatches("1990-01-01", "no se cual es")).toBe(false);
   });
 });
+
+describe("birthDateMatches fechas en palabras (caso real Cesar)", () => {
+  it("acepta la fecha completamente en palabras", async () => {
+    const { birthDateMatches } = await import("../../src/modules/voice/realtime-tools.js");
+    expect(birthDateMatches("1974-10-10", "Diez de octubre mil novecientos setenta y cuatro.")).toBe(true);
+    expect(birthDateMatches("1974-10-10", "diez de octubre del setenta y cuatro")).toBe(true);
+    expect(birthDateMatches("1990-01-01", "primero de enero de mil novecientos noventa")).toBe(true);
+    expect(birthDateMatches("1992-05-12", "doce de mayo del noventa y dos")).toBe(true);
+    expect(birthDateMatches("2003-08-25", "veinticinco de agosto de dos mil tres")).toBe(true);
+  });
+
+  it("sigue rechazando fechas incorrectas en palabras", async () => {
+    const { birthDateMatches } = await import("../../src/modules/voice/realtime-tools.js");
+    expect(birthDateMatches("1974-10-10", "once de octubre mil novecientos setenta y cuatro")).toBe(false);
+    expect(birthDateMatches("1974-10-10", "diez de noviembre del setenta y cuatro")).toBe(false);
+    expect(birthDateMatches("1974-10-10", "diez de octubre del ochenta y cuatro")).toBe(false);
+  });
+});

@@ -30,7 +30,9 @@ vi.mock("../../src/modules/scripts/script.service.js", () => ({
     getActiveBlock: vi.fn(async () => null),
     markUsed: vi.fn(async () => undefined)
   },
-  renderTextToPcm: renderTextToPcmMock
+  renderTextToPcm: renderTextToPcmMock,
+  applyScriptVars: (text: string, vars: Record<string, string>) =>
+    Object.entries(vars ?? {}).reduce((acc, [key, value]) => acc.split(`[${key}]`).join(value), text)
 }));
 
 import type { FlowAction, FlowEngineApi, FlowResult } from "../../src/modules/voice/flow.types.js";

@@ -528,6 +528,67 @@ const SPANISH_MONTHS: Record<string, number> = {
   julio: 7, agosto: 8, septiembre: 9, setiembre: 9, octubre: 10, noviembre: 11, diciembre: 12
 };
 
+const SPANISH_NUMBER_WORDS: Record<string, number> = {
+  cero: 0, un: 1, uno: 1, primero: 1, dos: 2, tres: 3, cuatro: 4, cinco: 5, seis: 6, siete: 7,
+  ocho: 8, nueve: 9, diez: 10, once: 11, doce: 12, trece: 13, catorce: 14, quince: 15,
+  dieciseis: 16, diecisiete: 17, dieciocho: 18, diecinueve: 19, veinte: 20, veintiuno: 21,
+  veintidos: 22, veintitres: 23, veinticuatro: 24, veinticinco: 25, veintiseis: 26,
+  veintisiete: 27, veintiocho: 28, veintinueve: 29, treinta: 30, cuarenta: 40, cincuenta: 50,
+  sesenta: 60, setenta: 70, ochenta: 80, noventa: 90
+};
+
+const SPANISH_HUNDREDS: Record<string, number> = {
+  cien: 100, ciento: 100, doscientos: 200, trescientos: 300, cuatrocientos: 400, quinientos: 500,
+  seiscientos: 600, setecientos: 700, ochocientos: 800, novecientos: 900
+};
+
+/**
+ * Extrae numeros de una frase hablada en español ("diez de octubre mil
+ * novecientos setenta y cuatro" -> [10, 1974]). Las transcripciones telefonicas
+ * suelen traer las fechas en palabras, sin un solo digito.
+ */
+export function extractSpokenNumbers(said: string): number[] {
+  const normalized = said.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+  const words = normalized.split(/[^a-z0-9]+/).filter(Boolean);
+  const numbers: number[] = [];
+  let current: number | null = null;
+
+  const closeCurrent = () => {
+    if (current !== null) numbers.push(current);
+    current = null;
+  };
+
+  for (const word of words) {
+    if (/^\d+$/.test(word)) {
+      closeCurrent();
+      numbers.push(Number(word));
+      continue;
+    }
+    if (word === "mil") {
+      current = (current === null || current === 1 ? 1 : current) * 1000;
+      continue;
+    }
+    if (word in SPANISH_HUNDREDS) {
+      current = (current ?? 0) + SPANISH_HUNDREDS[word];
+      continue;
+    }
+    if (word in SPANISH_NUMBER_WORDS) {
+      const value = SPANISH_NUMBER_WORDS[word];
+      if (current !== null && current >= 100) current += value;
+      else if (current !== null && current % 10 === 0 && current % 100 !== 0 && value < 10) current += value;
+      else {
+        closeCurrent();
+        current = value;
+      }
+      continue;
+    }
+    if (word === "y" && current !== null) continue;
+    closeCurrent();
+  }
+  closeCurrent();
+  return numbers;
+}
+
 export function birthDateMatches(customerBirth: Date | string, said: string): boolean {
   const iso = typeof customerBirth === "string" ? customerBirth.slice(0, 10) : customerBirth.toISOString().slice(0, 10);
   const [y, m, d] = iso.split("-");
@@ -538,13 +599,29 @@ export function birthDateMatches(customerBirth: Date | string, said: string): bo
 
   // Formatos hablados: "1 de enero de 1990", "01/01/90", "uno del uno del noventa"
   // llegan sin ceros a la izquierda o con el mes en palabras.
-  const tokens = said.split(/\D+/).filter(Boolean).map((token) => String(Number(token)));
+  // Formatos hablados: los numeros pueden venir en palabras ("diez de octubre
+  // mil novecientos setenta y cuatro") — extraerlos y comparar SIN ambiguedad:
+  // si dijo el mes en palabras, ese nombre manda; si todo es numerico, se exige
+  // el orden dia-mes-año (evita que el dia 10 "valide" el mes 10).
+  const numbers = extractSpokenNumbers(said);
   const lower = said.toLowerCase();
   const monthName = Object.keys(SPANISH_MONTHS).find((name) => lower.includes(name));
-  const dayOk = tokens.includes(String(Number(d)));
-  const monthOk = tokens.includes(String(Number(m))) || (monthName !== undefined && SPANISH_MONTHS[monthName] === Number(m));
-  const yearOk = tokens.includes(String(Number(y))) || tokens.includes(String(Number(yy)));
-  return dayOk && monthOk && yearOk;
+  const day = Number(d);
+  const month = Number(m);
+  const yearFull = Number(y);
+  const yearShort = Number(yy);
+
+  if (monthName !== undefined) {
+    return SPANISH_MONTHS[monthName] === month &&
+      numbers.includes(day) &&
+      (numbers.includes(yearFull) || numbers.includes(yearShort));
+  }
+  for (let i = 0; i + 2 < numbers.length + 1; i += 1) {
+    if (numbers[i] === day && numbers[i + 1] === month && (numbers[i + 2] === yearFull || numbers[i + 2] === yearShort)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export type RealtimeToolResult = { output: string; endCall?: "hangup" | "transfer" };
