@@ -568,6 +568,8 @@ export class RealtimeCallSession {
         },
         flushPlayback: () => this.player?.flush(),
         playbackBusy: () => !!this.player && (this.player.pendingMs > 0 || this.player.playingMs > 0),
+        lastSpeechSignalAt: () => this.lastSpeechSignalAt,
+        playingMs: () => this.player?.playingMs ?? 0,
         sendEvent: (event) => this.send(event),
         runTool: (name, args) => handleRealtimeTool(this.session, name, args),
         persistDianaText: (text) => persistRealtimeTurn(this.session, { assistantText: text }),

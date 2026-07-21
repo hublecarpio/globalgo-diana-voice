@@ -51,7 +51,8 @@ const scriptServiceMock = vi.hoisted(() => ({
   listScriptBlocks: vi.fn(),
   getScriptBlock: vi.fn(),
   upsertScriptBlock: vi.fn(),
-  renderScriptBlock: vi.fn()
+  renderScriptBlock: vi.fn(),
+  renderAllPendingBlocks: vi.fn()
 }));
 vi.mock("../../src/modules/scripts/script.service.js", () => scriptServiceMock);
 
@@ -703,6 +704,7 @@ describe("scripts API", () => {
     scriptServiceMock.getScriptBlock.mockReset();
     scriptServiceMock.upsertScriptBlock.mockReset();
     scriptServiceMock.renderScriptBlock.mockReset();
+    scriptServiceMock.renderAllPendingBlocks.mockReset();
   });
 
   afterEach(() => {
@@ -782,6 +784,19 @@ describe("scripts API", () => {
     scriptServiceMock.getScriptBlock.mockResolvedValueOnce(null);
     const missing = await app.inject({ method: "PATCH", url: `/scripts/${blockId}`, payload: { text: "Nuevo texto" } });
     expect(missing.statusCode).toBe(404);
+    await app.close();
+  });
+
+  it("renders every pending block via POST /scripts/render-all", async () => {
+    const app = await makeApp();
+    const summary = { rendered: ["g.uno#1"], failed: [], skippedTemplates: ["t2.situacion#1"] };
+    scriptServiceMock.renderAllPendingBlocks.mockResolvedValue(summary);
+
+    const response = await app.inject({ method: "POST", url: "/scripts/render-all" });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual(summary);
+    expect(scriptServiceMock.renderAllPendingBlocks).toHaveBeenCalledTimes(1);
     await app.close();
   });
 

@@ -290,11 +290,48 @@ describe("FlowEngine — interrupciones globales", () => {
     expect(r2.state).toBe("FIN");
   });
 
-  it("23. NO_LLAMAR: registra do-not-call y cuelga de inmediato", () => {
+  it("23. NO_LLAMAR post-validación: g.no_llamar + do-not-call y cuelga de inmediato", () => {
     const e = engine(2);
+    validar(e);
     const r = e.onIntent(i("NO_LLAMAR"));
     expect(playKeys(r.actions)).toEqual(["g.no_llamar"]);
     expect(toolNames(r.actions)).toEqual(["mark_do_not_call"]);
+    expect(hasHangup(r.actions)).toBe(true);
+    expect(r.state).toBe("FIN");
+  });
+
+  it("23b. NO_LLAMAR pre-validación: acuse breve SIN detalles de deuda + do-not-call + hangup", () => {
+    const e = engine(2); // GANCHO: interlocutor no validado
+    const r = e.onIntent(i("NO_LLAMAR"));
+    expect(playKeys(r.actions)).toEqual([]); // nunca g.no_llamar (menciona deuda/mora/gestor)
+    expect(r.actions[0].type).toBe("speakText");
+    const text = (r.actions[0] as { text: string }).text;
+    expect(text).toContain("no volveremos a llamar");
+    expect(text).not.toMatch(/deud|mora|gestor|cobranza/i);
+    expect(toolNames(r.actions)).toEqual(["mark_do_not_call"]);
+    expect(hasHangup(r.actions)).toBe(true);
+    expect(r.state).toBe("FIN");
+  });
+
+  it("23c. FRECUENCIA_OTRA pre-validación: respuesta neutra sin deuda + re-pregunta identidad", () => {
+    const e = engine(2);
+    const r = e.onIntent(i("FRECUENCIA_OTRA"));
+    expect(playKeys(r.actions)).toEqual(["t2.identidad"]); // nunca g.frecuencia (habla del contrato y la mora)
+    expect(r.actions[0].type).toBe("speakText");
+    expect((r.actions[0] as { text: string }).text).not.toMatch(/deud|mora|cuota|contrato|vencid/i);
+    expect(r.state).toBe("VALIDACION");
+  });
+
+  it("23d. ENFERMO_SIN_TRABAJO pre-validación: empatía neutra + escalate ALTA + hangup, sin g.enfermo", () => {
+    const e = engine(2);
+    e.onIntent(i("TITULAR_SI")); // VALIDACION, aún sin validar
+    const r = e.onIntent(i("ENFERMO_SIN_TRABAJO"));
+    expect(playKeys(r.actions)).toEqual([]); // nunca g.enfermo (implica plan de deuda)
+    expect(r.actions[0].type).toBe("speakText");
+    expect((r.actions[0] as { text: string }).text).not.toMatch(/deud|plan|supervisor|pag/i);
+    const esc = r.actions.find((a) => a.type === "tool") as Extract<FlowAction, { type: "tool" }>;
+    expect(esc.name).toBe("escalate_human");
+    expect(esc.args.priority).toBe("ALTA");
     expect(hasHangup(r.actions)).toBe(true);
     expect(r.state).toBe("FIN");
   });
@@ -454,12 +491,86 @@ describe("FlowEngine — objeciones y ramas restantes", () => {
     expect(e.onSilence(1).actions).toEqual([{ type: "none" }]);
   });
 
-  it("39. parsePromiseDate entiende relativos y formatos comunes", () => {
-    const now = new Date(NOW);
+  it("39. parsePromiseDate entiende relativos, formatos comunes y días de semana", () => {
+    const now = new Date(NOW); // martes 2026-07-21
     expect(parsePromiseDate("mañana", now)?.getDate()).toBe(22);
     expect(parsePromiseDate("pasado mañana", now)?.getDate()).toBe(23);
     expect(parsePromiseDate("22/07/2026", now)?.getDate()).toBe(22);
-    expect(parsePromiseDate("el viernes", now)).toBeNull();
+    expect(parsePromiseDate("el viernes", now)?.getDate()).toBe(24); // próxima ocurrencia
+    expect(parsePromiseDate("el sábado", now)?.getDate()).toBe(25); // con tilde
+    expect(parsePromiseDate("el martes", now)?.getDate()).toBe(28); // hoy es martes -> +7
+    expect(parsePromiseDate("el otro mes", now)).toBeNull();
+  });
+
+  it("39b. PROMESA con día de semana aplica la política de 48h; fecha no parseable pide fecha concreta", () => {
+    // "el viernes" desde el martes = +3 días > 48h: se rechaza.
+    const a = engine(1);
+    validar(a);
+    const r1 = a.onIntent(i("PROMESA", { fecha: "el viernes", monto: 280 }));
+    expect(r1.actions).toHaveLength(1);
+    expect(r1.actions[0].type).toBe("speakText");
+    expect(toolNames(r1.actions)).toEqual([]);
+    expect(r1.state).toBe("SITUACION");
+    // "el jueves" = +2 días: dentro de 48h, se registra normalizada a ISO.
+    const r2 = a.onIntent(i("PROMESA", { fecha: "el jueves" }));
+    const promise = r2.actions.find((x) => x.type === "tool" && x.name === "register_promise") as
+      | Extract<FlowAction, { type: "tool" }>
+      | undefined;
+    expect(promise?.args.promised_date).toBe("2026-07-23");
+    expect(r2.state).toBe("FIN");
+
+    // Fecha no interpretable: NUNCA llega cruda a register_promise; se pide fecha exacta.
+    const b = engine(1);
+    validar(b);
+    const r3 = b.onIntent(i("PROMESA", { fecha: "el otro mes", monto: 300 }));
+    expect(r3.actions).toHaveLength(1);
+    expect(r3.actions[0].type).toBe("speakText");
+    expect((r3.actions[0] as { text: string }).text).toMatch(/fecha concreta|cuarenta y ocho/);
+    expect(toolNames(r3.actions)).toEqual([]);
+    expect(r3.state).toBe("SITUACION");
+    // El reintento con fecha válida registra (y conserva el monto capturado antes).
+    const r4 = b.onIntent(i("PROMESA", { fecha: "mañana" }));
+    const promise2 = r4.actions.find((x) => x.type === "tool" && x.name === "register_promise") as
+      | Extract<FlowAction, { type: "tool" }>
+      | undefined;
+    expect(promise2?.args).toMatchObject({ promised_date: "2026-07-22", amount: 300 });
+    expect(r4.state).toBe("FIN");
+  });
+
+  it("39c. onToolFailure(register_promise): sale de FIN, pide la fecha de nuevo y permite reintentar", () => {
+    const e = engine(2);
+    validar(e);
+    const r = e.onIntent(i("PROMESA", { fecha: "mañana", monto: 280 }));
+    expect(toolNames(r.actions)).toContain("register_promise");
+    expect(r.state).toBe("FIN");
+    // El integrador reporta que register_promise devolvió ok:false.
+    const rec = e.onToolFailure("register_promise");
+    expect(rec.actions).toHaveLength(1);
+    expect(rec.actions[0].type).toBe("speakText");
+    expect(rec.state).toBe("CIERRE");
+    expect(e.state).toBe("CIERRE");
+    // Nueva PROMESA vuelve a intentar el registro (la fecha vieja se descartó).
+    const retry = e.onIntent(i("PROMESA", { fecha: "pasado mañana", monto: 280 }));
+    const promise = retry.actions.find((x) => x.type === "tool" && x.name === "register_promise") as
+      | Extract<FlowAction, { type: "tool" }>
+      | undefined;
+    expect(promise?.args.promised_date).toBe("2026-07-23");
+  });
+
+  it("39d. onToolFailure(schedule_callback): vuelve del FIN y re-arma la espera de horario", () => {
+    const e = engine(1);
+    const r1 = e.onIntent(i("OCUPADO_LUEGO"));
+    expect(r1.state).toBe("GANCHO"); // primera vez pregunta horario (g.ocupado)
+    const r2 = e.onIntent(i("OCUPADO_LUEGO", { horario: "mañana en la tarde" }));
+    expect(toolNames(r2.actions)).toEqual(["schedule_callback"]);
+    expect(r2.state).toBe("FIN");
+    const rec = e.onToolFailure("schedule_callback");
+    expect(rec.actions[0].type).toBe("speakText");
+    expect(rec.state).not.toBe("FIN");
+    // El siguiente horario reintenta el agendamiento.
+    const retry = e.onIntent(i("OCUPADO_LUEGO", { horario: "el jueves en la mañana" }));
+    expect(toolNames(retry.actions)).toContain("schedule_callback");
+    expect(retry.state).toBe("FIN");
   });
 
   it("40. describeFlow expone la tabla de estados para debugging/API", () => {

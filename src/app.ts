@@ -23,7 +23,7 @@ import { validateIdentity } from "./modules/customers/customer.rules.js";
 import { queryExternalPortfolio } from "./modules/portfolio/external-portfolio.service.js";
 import { retellAdapter } from "./modules/retell/retell.adapter.js";
 import { GLOBAL_BLOCK_KEYS, STAGE_BLOCK_KEYS } from "./modules/scripts/script-keys.js";
-import { getScriptBlock, listScriptBlocks, renderScriptBlock, upsertScriptBlock } from "./modules/scripts/script.service.js";
+import { getScriptBlock, listScriptBlocks, renderAllPendingBlocks, renderScriptBlock, upsertScriptBlock } from "./modules/scripts/script.service.js";
 import { listRolePermissions } from "./modules/roles/role-policy.js";
 import { smsAdapter } from "./modules/sms/sms.adapter.js";
 import { checkOpenAiStatus, getVoiceProviderStatus, synthesizeSpeech, transcribeAudioBase64 } from "./modules/voice/openai-audio.service.js";
@@ -1343,6 +1343,10 @@ export async function buildApp() {
       active: body.active ?? block.active
     });
   });
+
+  // Renderiza todos los bloques PENDING (p.ej. sembrados por seed): audio para los
+  // que no tienen placeholders y marca de plantilla para los que sí (skippedTemplates).
+  app.post("/scripts/render-all", async () => renderAllPendingBlocks());
 
   app.post("/scripts/:id/render", async (request) => {
     const { id } = z.object({ id: z.string().min(1) }).parse(request.params);

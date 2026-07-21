@@ -19,14 +19,21 @@ import type {
 } from "./flow.types.js";
 import type { RealtimeToolResult } from "./realtime-tools.js";
 // Modulos de los Agentes E y F (contratos en script.types.ts / flow.types.ts).
-import { FlowEngine } from "./flow-engine.js";
-import { prismaScriptRepository } from "../scripts/script.service.js";
-import { synthesizeSpeech } from "./openai-audio.service.js";
+import { FlowEngine, parsePromiseDate } from "./flow-engine.js";
+import { prismaScriptRepository, renderTextToPcm } from "../scripts/script.service.js";
 
 export const CLASSIFIER_TOOL_NAME = "clasificar";
 const MAX_ACTION_DEPTH = 4;
 const SILENCE_POLL_MS = 500;
 const SILENCE_AFTER_MS = 5_000;
+const MAX_PROCESSED_CALL_IDS = 200;
+// Misma ventana que speechLikelyWithin en realtime-session.ts (duplicado minimo para
+// no importar la sesion desde el router: seria un import circular).
+const SPEECH_LIKELY_WINDOW_MS = 500;
+
+function speechLikely(lastSignalAt: number, now: number): boolean {
+  return lastSignalAt > 0 && now - lastSignalAt <= SPEECH_LIKELY_WINDOW_MS;
+}
 
 export function isFlowMode(): boolean {
   return env.VOICE_ORCHESTRATION_MODE === "flow";
@@ -100,6 +107,101 @@ export function effectiveStageOf(customer: { currentOverdueInstallments?: unknow
   return stage === 1 || stage === 2 || stage === 3 || stage === 4 ? (stage as 1 | 2 | 3 | 4) : 2;
 }
 
+// ---------------------------------------------------------------------------
+// Normalizacion deterministica de fechas/horarios hablados (hallazgo 1)
+// ---------------------------------------------------------------------------
+
+const SPOKEN_WEEKDAY_NAMES = ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"] as const;
+const SPOKEN_MONTH_NAMES = [
+  "enero", "febrero", "marzo", "abril", "mayo", "junio",
+  "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"
+] as const;
+
+/** yyyy-mm-dd con componentes locales (toISOString corre el dia segun huso). */
+function localIsoDate(d: Date): string {
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${d.getFullYear()}-${mm}-${dd}`;
+}
+
+/** Fecha hablada para bloques de guion: "viernes veinticuatro de julio". */
+export function spokenDateOf(date: Date): string {
+  return `${SPOKEN_WEEKDAY_NAMES[date.getDay()]} ${spokenCount(date.getDate(), 1)} de ${SPOKEN_MONTH_NAMES[date.getMonth()]}`;
+}
+
+/** Franja horaria hablada -> hora local (sin franja -> 10:00). */
+export function spokenTimeOfDayHour(said: string): number {
+  const t = said.toLowerCase();
+  if (/mediod/.test(t)) return 12;
+  if (/noche/.test(t)) return 19;
+  if (/tarde/.test(t)) return 15;
+  return 10; // "en la mañana" o sin franja
+}
+
+/**
+ * Normalizador deterministico de fechas/horarios hablados (puro, `now` inyectable).
+ * Entiende ISO (con o sin hora), dd/mm[/yyyy], "hoy", "mañana", "pasado mañana" y
+ * dias de semana ("el viernes" -> proxima ocurrencia; si hoy es viernes -> +7), mas
+ * franjas ("en la mañana" 10:00, "al mediodia" 12:00, "en la tarde" 15:00,
+ * "en la noche" 19:00; sin franja 10:00). Si el resultado quedaria en el pasado
+ * ("hoy en la mañana" dicho por la tarde) se corre al dia siguiente.
+ * Devuelve null si no se puede interpretar.
+ */
+export function normalizeSpokenDateTime(said: unknown, now: Date): Date | null {
+  const raw = String(said ?? "").trim();
+  if (!raw) return null;
+  // ISO con hora explicita (posible zona horaria): se respeta tal cual.
+  if (/^\d{4}-\d{2}-\d{2}[t ]\d{1,2}:\d{2}/i.test(raw)) {
+    const parsed = new Date(raw);
+    if (!Number.isNaN(parsed.getTime())) return parsed;
+  }
+  const day = parsePromiseDate(raw, now);
+  if (!day) return null;
+  const result = new Date(day.getFullYear(), day.getMonth(), day.getDate(), spokenTimeOfDayHour(raw), 0, 0, 0);
+  for (let i = 0; result.getTime() <= now.getTime() && i < 366; i += 1) result.setDate(result.getDate() + 1);
+  return result;
+}
+
+/**
+ * scheduled_at de schedule_callback SIEMPRE termina en ISO: vacio o inparseable cae
+ * al default "mañana 10:00" (y se loguea) en vez de producir NaN en la tool.
+ */
+export function normalizeScheduledAtArg(raw: unknown, now: Date, log?: RouterLog): string {
+  const parsed = normalizeSpokenDateTime(raw, now);
+  if (parsed) return parsed.toISOString();
+  const fallback = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 10, 0, 0, 0);
+  log?.warn({ raw: String(raw ?? "") }, "flow: scheduled_at vacio o no parseable; se agenda mañana 10:00 por defecto");
+  return fallback.toISOString();
+}
+
+/** Normaliza args textuales de tools de negocio antes de ejecutarlas (hallazgo 1a). */
+export function normalizeToolArgs(
+  name: string,
+  args: Record<string, unknown>,
+  now: Date,
+  log?: RouterLog
+): Record<string, unknown> {
+  if (name === "schedule_callback") {
+    return { ...args, scheduled_at: normalizeScheduledAtArg(args.scheduled_at, now, log) };
+  }
+  if (name === "register_promise" && typeof args.promised_date === "string" && !/^\d{4}-\d{2}-\d{2}$/.test(args.promised_date)) {
+    const parsed = normalizeSpokenDateTime(args.promised_date, now);
+    if (parsed) return { ...args, promised_date: localIsoDate(parsed) };
+    // Se deja tal cual: la tool devolvera ok:false y la recuperacion pedira la fecha.
+    log?.warn({ promisedDate: args.promised_date }, "flow: promised_date no parseable; la tool decidira");
+  }
+  return args;
+}
+
+/** true si la salida JSON de una tool trae ok:false (registro NO efectuado). */
+export function toolOutputFailed(output: string): boolean {
+  try {
+    return JSON.parse(output)?.ok === false;
+  } catch {
+    return false;
+  }
+}
+
 /** Mapea la sesion cargada por loadRealtimeSession al contrato FlowCustomerContext. */
 export function buildFlowCustomerContext(session: any): FlowCustomerContext {
   const customer = session?.customer;
@@ -141,27 +243,47 @@ export type PromiseSlots = { fecha?: string; monto?: number; hora?: string };
  * Vars habladas para plantillas [Nombre]/[N]/[Monto]/[MontoTotal] (mismas claves
  * que buildCustomerScriptVars del Agente E) + vars de negociacion ([fecha],
  * [monto], [hora]) capturadas de los slots de PROMESA / OCUPADO_LUEGO.
+ * [fecha]: si el dicho del cliente se puede normalizar ("el viernes", "mañana"),
+ * se habla la fecha real ("viernes veinticuatro de julio"); si no, va tal cual.
  */
-export function buildFlowVars(ctx: FlowCustomerContext, promise?: PromiseSlots): Record<string, string> {
+export function buildFlowVars(ctx: FlowCustomerContext, promise?: PromiseSlots, now: Date = new Date()): Record<string, string> {
   const vars: Record<string, string> = {
     Nombre: ctx.firstName,
     N: spokenCount(ctx.currentOverdueInstallments, 1),
     Monto: spokenSoles(ctx.weeklyInstallmentAmount, 250),
     MontoTotal: spokenSoles(ctx.totalOverdueAmount, 0)
   };
-  if (promise?.fecha) vars.fecha = promise.fecha;
+  if (promise?.fecha) {
+    const parsed = parsePromiseDate(promise.fecha, now);
+    vars.fecha = parsed ? spokenDateOf(parsed) : promise.fecha;
+  }
   if (promise?.monto && promise.monto > 0) vars.monto = spokenSoles(promise.monto, 0);
   if (promise?.hora) vars.hora = promise.hora;
   return vars;
 }
 
+const LEADING_ARTICLE_RE = /^el\s+/i;
+
+/**
+ * Si el bloque ya trae el articulo ("el [fecha]") y el valor empieza con "el "
+ * ("el viernes"), se quita del valor para no hablar "el el viernes".
+ */
+function dedupedArticleValue(text: string, placeholderKey: string, value: string): string {
+  if (!LEADING_ARTICLE_RE.test(value)) return value;
+  const escaped = placeholderKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`[Ee]l\\s+\\[${escaped}\\]`).test(text) ? value.replace(LEADING_ARTICLE_RE, "") : value;
+}
+
 /** Reemplaza [Var] por su valor + placeholders heredados del guion de stage.strategy. */
 export function applyRouterVars(text: string, vars: Record<string, string>): string {
   let out = text;
-  for (const [key, value] of Object.entries(vars)) out = out.split(`[${key}]`).join(value);
-  out = out.split("[FECHA_PROMETIDA]").join(vars.fecha ?? "la fecha acordada");
+  for (const [key, value] of Object.entries(vars)) {
+    out = out.split(`[${key}]`).join(dedupedArticleValue(out, key, value));
+  }
+  const fechaVal = (key: string, fallback: string) => dedupedArticleValue(out, key, vars.fecha ?? fallback);
+  out = out.split("[FECHA_PROMETIDA]").join(fechaVal("FECHA_PROMETIDA", "la fecha acordada"));
   out = out.split("[MONTO_PROMETIDO]").join(vars.monto ?? "el monto acordado");
-  out = out.split("[HOY_O_MANANA]").join(vars.fecha ?? "hoy o mañana");
+  out = out.split("[HOY_O_MANANA]").join(fechaVal("HOY_O_MANANA", "hoy o mañana"));
   out = out.split("[HORA]").join(vars.hora ?? "la hora que coordinamos");
   return out;
 }
@@ -358,11 +480,12 @@ export type FlowMetrics = {
   fallbackSynth: number;
   unclassified: number;
   bargeIns: number;
+  bargeInsIgnored: number;
   toolCalls: number;
 };
 
 export function createFlowMetrics(): FlowMetrics {
-  return { intents: 0, blocksPlayed: 0, fallbackSynth: 0, unclassified: 0, bargeIns: 0, toolCalls: 0 };
+  return { intents: 0, blocksPlayed: 0, fallbackSynth: 0, unclassified: 0, bargeIns: 0, bargeInsIgnored: 0, toolCalls: 0 };
 }
 
 /** Como ScriptRepository pero con `vars` (el repo del Agente E las acepta). */
@@ -393,6 +516,14 @@ export type FlowActionDeps = {
    * acciones de seguimiento a ejecutar.
    */
   onIdentityValidated?: (valid: boolean) => Promise<FlowAction[]>;
+  /**
+   * Hallazgo 1c: register_promise/schedule_callback devolvieron ok:false. Devuelve
+   * las acciones de recuperacion (normalmente engine.onToolFailure). El resto de la
+   * cadena original (cierre/finalizar/hangup) NO se ejecuta.
+   */
+  onToolFailure?: (tool: string) => Promise<FlowAction[]>;
+  /** Reloj inyectable para normalizar fechas habladas (default: new Date()). */
+  now?: () => Date;
   requestEnd: (action: "hangup" | "transfer") => void;
   metrics: FlowMetrics;
   log: RouterLog;
@@ -467,14 +598,26 @@ export async function applyFlowActions(
       }
       case "tool": {
         deps.metrics.toolCalls += 1;
+        // Hallazgo 1a: fechas/horarios hablados se normalizan a ISO antes de la tool.
+        const args = normalizeToolArgs(action.name, action.args, deps.now?.() ?? new Date(), deps.log);
         let result: RealtimeToolResult;
         try {
-          result = await deps.runTool(action.name, action.args);
+          result = await deps.runTool(action.name, args);
         } catch (error) {
           deps.log.error({ error, tool: action.name }, "flow: fallo tool de negocio");
           break;
         }
         await deps.persistToolTurn(action.name);
+        // Hallazgo 1c: un registro fallido NUNCA se celebra. Se corta la cadena
+        // (no suenan cierre/finalizar/hangup posteriores) y se piden los datos de
+        // nuevo via onToolFailure (el engine retrocede a un estado recuperable).
+        if ((action.name === "register_promise" || action.name === "schedule_callback") && toolOutputFailed(result.output)) {
+          deps.log.warn({ tool: action.name, output: result.output.slice(0, 200) },
+            "flow: tool de registro devolvio ok:false; se corta la cadena y se pide el dato de nuevo");
+          const recovery = deps.onToolFailure ? await deps.onToolFailure(action.name) : [];
+          const followed = await applyFlowActions(recovery, deps, depth + 1);
+          return { spoke: spoke || followed.spoke };
+        }
         if (action.name === "validate_identity" && deps.onIdentityValidated) {
           const valid = parseValidateIdentityOutput(result.output);
           const followUp = await deps.onIdentityValidated(valid);
@@ -509,6 +652,14 @@ export type FlowRouterHost = {
   flushPlayback: () => void;
   /** true si hay audio sonando o encolado en el PacedPlayer. */
   playbackBusy: () => boolean;
+  /**
+   * Timestamp (Date.now) de la ultima voz confirmada por el noise gate
+   * (lastSpeechSignalAt de la sesion). Si el host lo provee, el barge-in de flow
+   * exige voz confirmada reciente antes de hacer flush (proteccion anti-ruido).
+   */
+  lastSpeechSignalAt?: () => number;
+  /** Milisegundos reproducidos del audio actual (player.playingMs). Si el host lo provee, se exige el minimo VOICE_BARGE_IN_MIN_PLAYBACK_MS antes del flush. */
+  playingMs?: () => number;
   /** Envia un evento JSON al WS de OpenAI. */
   sendEvent: (event: unknown) => void;
   runTool: (name: string, args: Record<string, unknown>) => Promise<RealtimeToolResult>;
@@ -525,13 +676,20 @@ export type RouterOverrides = {
   synthesize?: (text: string) => Promise<Buffer | null>;
 };
 
+/**
+ * Sintesis de contingencia (hallazgo 3): delega en renderTextToPcm del registro de
+ * guiones, que fuerza Cartesia (voz clonada) cuando esta configurada aunque
+ * TTS_PROVIDER sea otro, y decima 24k->8k cuando el proveedor no entrega 8k.
+ * Sin esto, un PCM de OpenAI a 24k encolado al player de 8k suena 3x lento y un
+ * fallback edge cambia de voz respecto a los bloques Cartesia.
+ */
 function defaultSynthesize(log: RouterLog) {
   return async (text: string): Promise<Buffer | null> => {
     try {
-      const audio = await synthesizeSpeech({ text, responseFormat: "pcm" });
-      return Buffer.from(audio.audioBase64, "base64");
+      const { pcm } = await renderTextToPcm(text);
+      return pcm;
     } catch (error) {
-      log.error({ error, textPreview: text.slice(0, 80) }, "flow: fallo sintesis de contingencia (Cartesia)");
+      log.error({ error, textPreview: text.slice(0, 80) }, "flow: fallo sintesis de contingencia");
       return null;
     }
   };
@@ -551,6 +709,8 @@ export class RealtimeFlowRouter {
   private silenceCount: 0 | 1 | 2 = 0;
   private silenceTimer: NodeJS.Timeout | null = null;
   private idleSince: number | null = null;
+  /** true entre speech_started y speech_stopped/clasificacion: el watchdog de silencio no cuenta (hallazgo 2). */
+  private speechInProgress = false;
 
   constructor(
     private session: any,
@@ -579,18 +739,40 @@ export class RealtimeFlowRouter {
    * Barge-in en flow: si el cliente habla mientras suena un bloque, se descarta
    * la cola local (sin truncate/cancel: no hay audio del modelo) y el flujo
    * continua con el proximo intent clasificado.
+   *
+   * Protecciones anti-ruido (hallazgo 4), espejo del modo generative: cuando el
+   * host expone lastSpeechSignalAt/playingMs, el flush exige voz confirmada por el
+   * gate en los ultimos ~500ms Y un minimo de reproduccion
+   * (VOICE_BARGE_IN_MIN_PLAYBACK_MS); si no se cumplen, se ignora y se cuenta en
+   * bargeInsIgnored. Sin esos accessors se conserva el comportamiento previo.
    */
-  onSpeechStarted(): void {
-    this.silenceCount = 0;
-    this.idleSince = null;
-    if (this.host.playbackBusy()) {
-      this.metrics.bargeIns += 1;
-      this.host.flushPlayback();
+  onSpeechStarted(now: number = Date.now()): void {
+    const signalAt = this.host.lastSpeechSignalAt?.();
+    const likelySpeech = signalAt === undefined || speechLikely(signalAt, now);
+    if (likelySpeech) {
+      this.silenceCount = 0;
+      this.idleSince = null;
+      this.speechInProgress = true; // hallazgo 2: pausa el watchdog mientras habla
     }
+    if (!this.host.playbackBusy()) return;
+    if (!likelySpeech) {
+      this.metrics.bargeInsIgnored += 1;
+      this.host.log.info({ lastSpeechSignalAt: signalAt }, "flow: speech_started sin voz confirmada por el gate; barge-in ignorado como ruido");
+      return;
+    }
+    const playingMs = this.host.playingMs?.();
+    if (playingMs !== undefined && playingMs < env.VOICE_BARGE_IN_MIN_PLAYBACK_MS) {
+      this.metrics.bargeInsIgnored += 1;
+      this.host.log.info({ playingMs: Math.round(playingMs) }, "flow: barge-in demasiado temprano; se ignora para no cortar el bloque");
+      return;
+    }
+    this.metrics.bargeIns += 1;
+    this.host.flushPlayback();
   }
 
   onSpeechStopped(): void {
     this.idleSince = null;
+    this.speechInProgress = false;
   }
 
   /** response.function_call_arguments.done del router (camino principal). */
@@ -598,7 +780,7 @@ export class RealtimeFlowRouter {
     if (this.disposed) return;
     const callId = typeof msg?.call_id === "string" && msg.call_id ? msg.call_id : null;
     if (callId && this.processedCallIds.has(callId)) return;
-    if (callId) this.processedCallIds.add(callId);
+    if (callId) this.rememberCallId(callId);
     if (msg?.name !== CLASSIFIER_TOOL_NAME) {
       this.host.log.warn({ name: msg?.name }, "flow: tool inesperada en modo router");
       return;
@@ -626,7 +808,7 @@ export class RealtimeFlowRouter {
       sawClassification = true;
       const callId = typeof item.call_id === "string" && item.call_id ? item.call_id : null;
       if (callId && this.processedCallIds.has(callId)) continue;
-      if (callId) this.processedCallIds.add(callId);
+      if (callId) this.rememberCallId(callId);
       let args: any = {};
       try {
         args = JSON.parse(item.arguments || "{}");
@@ -650,6 +832,7 @@ export class RealtimeFlowRouter {
       fallbackSynth: this.metrics.fallbackSynth,
       unclassified: this.metrics.unclassified,
       bargeIns: this.metrics.bargeIns,
+      bargeInsIgnored: this.metrics.bargeInsIgnored,
       toolCalls: this.metrics.toolCalls,
       identidadValidada: this.identityValidated
     };
@@ -657,10 +840,16 @@ export class RealtimeFlowRouter {
 
   dispose(): void {
     this.disposed = true;
-    if (this.silenceTimer) {
-      clearInterval(this.silenceTimer);
-      this.silenceTimer = null;
+    this.stopSilenceWatch();
+  }
+
+  /** Cap FIFO del dedupe de call_ids (hallazgo 9): maximo 200 en memoria. */
+  private rememberCallId(callId: string): void {
+    if (this.processedCallIds.size >= MAX_PROCESSED_CALL_IDS) {
+      const oldest = this.processedCallIds.values().next().value;
+      if (oldest !== undefined) this.processedCallIds.delete(oldest);
     }
+    this.processedCallIds.add(callId);
   }
 
   private async handleClassification(args: any, callId: string | null): Promise<void> {
@@ -673,6 +862,7 @@ export class RealtimeFlowRouter {
     this.metrics.intents += 1;
     this.silenceCount = 0;
     this.idleSince = null;
+    this.speechInProgress = false; // turno del cliente ya transcrito y clasificado
 
     if (name === "PROMESA") {
       if (slots.fecha) this.promiseSlots.fecha = String(slots.fecha);
@@ -691,9 +881,6 @@ export class RealtimeFlowRouter {
       return;
     }
     this.host.log.info({ intent: name, state: result.state, actions: result.actions.map((a) => a.type) }, "flow: intent clasificado");
-    // Estado del flujo de vuelta al router como salida de la tool: es el canal
-    // mas barato (sin items system periodicos ni response.create extra).
-    this.ackClassification(callId, result.state);
     const { spoke } = await this.dispatch(result);
 
     // PREGUNTA_LIBRE: si el engine no hablo nada, DIANA responde con la frase
@@ -702,6 +889,11 @@ export class RealtimeFlowRouter {
       const suggested = typeof slots.respuestaSugerida === "string" ? slots.respuestaSugerida.trim() : "";
       if (suggested) await this.dispatch({ actions: [{ type: "speakText", text: suggested }], state: result.state });
     }
+    // Hallazgo 7: el ack va DESPUES de dispatch (incluida la reinyeccion de
+    // validate_identity) para que estado e identidadValidada viajen frescos al
+    // clasificador. Estado del flujo como salida de la tool: es el canal mas
+    // barato (sin items system periodicos ni response.create extra).
+    this.ackClassification(callId, this.engine.state);
     this.armSilenceWatch();
   }
 
@@ -720,7 +912,7 @@ export class RealtimeFlowRouter {
   }
 
   private async dispatch(result: FlowResult): Promise<{ spoke: boolean }> {
-    const vars = buildFlowVars(this.ctx, this.promiseSlots);
+    const vars = buildFlowVars(this.ctx, this.promiseSlots, new Date());
     const deps: FlowActionDeps = {
       customerId: this.ctx.customerId,
       vars,
@@ -740,6 +932,15 @@ export class RealtimeFlowRouter {
         });
         return follow.actions;
       },
+      onToolFailure: async (tool) => {
+        // FlowEngine expone onToolFailure fuera del contrato FlowEngineApi (no se
+        // puede tocar flow.types.ts); engines de test sin el metodo caen a un
+        // speakText generico que pide el dato de nuevo.
+        const engine = this.engine as FlowEngineApi & { onToolFailure?: (tool: string) => FlowResult };
+        if (typeof engine.onToolFailure === "function") return engine.onToolFailure(tool).actions;
+        return [{ type: "speakText", text: "Disculpa, tuve un problema registrando ese dato. ¿Me lo repites por favor?" }];
+      },
+      now: () => new Date(),
       requestEnd: (action) => this.host.requestEnd(action),
       metrics: this.metrics,
       log: this.host.log
@@ -754,13 +955,30 @@ export class RealtimeFlowRouter {
    */
   private armSilenceWatch(): void {
     if (this.disposed || this.silenceTimer) return;
+    if (this.silenceCount >= 2 || this.engine.state === "FIN") return; // hallazgo 9: no re-armar tras el cierre
     this.silenceTimer = setInterval(() => this.checkSilence(), SILENCE_POLL_MS);
     this.silenceTimer.unref?.();
   }
 
+  private stopSilenceWatch(): void {
+    if (this.silenceTimer) {
+      clearInterval(this.silenceTimer);
+      this.silenceTimer = null;
+    }
+  }
+
   private checkSilence(): void {
-    if (this.disposed || this.silenceCount >= 2) return;
-    if (this.host.playbackBusy()) {
+    if (this.disposed) return;
+    // Hallazgo 9: tras onSilence(2) o con el flujo en FIN el timer se detiene
+    // definitivamente (no queda un intervalo vivo hasta el dispose).
+    if (this.silenceCount >= 2 || this.engine.state === "FIN") {
+      this.stopSilenceWatch();
+      return;
+    }
+    // Hallazgo 2: mientras el cliente esta hablando (speech_started sin
+    // speech_stopped/clasificacion) NO corre el reloj de silencio: un monologo
+    // largo no debe disparar "¿Sigues ahi?" ni el corte.
+    if (this.speechInProgress || this.host.playbackBusy()) {
       this.idleSince = null;
       return;
     }
@@ -773,6 +991,7 @@ export class RealtimeFlowRouter {
     this.silenceCount = (this.silenceCount + 1) as 1 | 2;
     const occurrence = this.silenceCount as 1 | 2;
     this.idleSince = null;
+    if (occurrence === 2) this.stopSilenceWatch();
     try {
       const result = this.engine.onSilence(occurrence);
       void this.dispatch(result).catch((error) =>

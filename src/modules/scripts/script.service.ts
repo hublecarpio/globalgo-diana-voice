@@ -132,12 +132,23 @@ function downsamplePcm16(pcm: Buffer, fromRate: number, toRate = SAMPLE_RATE): B
   return out;
 }
 
+/**
+ * Proveedor TTS preferido para audio de guiones: Cartesia (voz clonada) SIEMPRE que
+ * este configurado, aunque TTS_PROVIDER sea edge/openai (los bloques pre-renderizados
+ * son Cartesia y la contingencia debe sonar con la misma voz). Sin Cartesia se
+ * resuelve por env como siempre.
+ */
 function preferredProvider(): "cartesia" | undefined {
   return env.CARTESIA_API_KEY && env.CARTESIA_TTS_VOICE_ID ? "cartesia" : undefined;
 }
 
-/** Sintetiza texto final a PCM16 LE mono 8k (forzando Cartesia si esta configurado). */
-async function renderTextToPcm(text: string, voiceId?: string | null): Promise<{ pcm: Buffer; voice: string | null }> {
+/**
+ * Sintetiza texto final a PCM16 LE mono 8k (forzando Cartesia si esta configurado y
+ * decimando 24k->8k cuando el proveedor no entrega 8k). Exportada para que el flow
+ * router la use como sintesis de contingencia (misma voz y mismo sample rate que los
+ * bloques pre-renderizados).
+ */
+export async function renderTextToPcm(text: string, voiceId?: string | null): Promise<{ pcm: Buffer; voice: string | null }> {
   const result = await synthesizeSpeech({
     text,
     responseFormat: "pcm",
@@ -303,6 +314,64 @@ async function materializePcm(block: ScriptBlockRow, vars?: Record<string, strin
   return pcm;
 }
 
+export type RenderAllPendingResult = {
+  /** Bloques sin placeholders renderizados a audio via TTS. */
+  rendered: string[];
+  /** Bloques que fallaron al renderizar (quedan FAILED). */
+  failed: string[];
+  /** Plantillas con placeholders: sin TTS, quedan RENDERED con audioPath null (se materializan por cliente). */
+  skippedTemplates: string[];
+};
+
+/**
+ * Renderiza TODOS los bloques PENDING (p.ej. sembrados por seed sin pasar por
+ * upsertScriptBlock). Secuencial a proposito: evita rafagas contra el TTS.
+ */
+export async function renderAllPendingBlocks(): Promise<RenderAllPendingResult> {
+  const blocks = (await prisma.scriptBlock.findMany({
+    where: { audioStatus: "PENDING" },
+    orderBy: [{ key: "asc" }, { variant: "asc" }]
+  })) as ScriptBlockRow[];
+  const result: RenderAllPendingResult = { rendered: [], failed: [], skippedTemplates: [] };
+  for (const block of blocks) {
+    const label = baseCacheKey(block.key, block.variant);
+    const isTemplate = hasScriptVars(block.text);
+    try {
+      await renderScriptBlock(block.id);
+      (isTemplate ? result.skippedTemplates : result.rendered).push(label);
+    } catch {
+      result.failed.push(label);
+    }
+  }
+  return result;
+}
+
+// Render lazy anti-estampida (hallazgo 6c): un solo render en vuelo por key; las
+// llamadas concurrentes esperan el mismo trabajo. Un render fallido marca FAILED en
+// DB, asi que no se reintenta en cada llamada ("una vez").
+const lazyRenderInFlight = new Map<string, Promise<void>>();
+
+async function lazyRenderPendingForKey(key: string): Promise<void> {
+  const inFlight = lazyRenderInFlight.get(key);
+  if (inFlight) return inFlight;
+  const job = (async () => {
+    const pending = (await prisma.scriptBlock.findMany({
+      where: { key, active: true, audioStatus: "PENDING" },
+      orderBy: { variant: "asc" }
+    })) as ScriptBlockRow[];
+    for (const block of pending) {
+      // renderScriptBlock tambien resuelve plantillas (las marca RENDERED sin TTS).
+      await renderScriptBlock(block.id).catch(() => undefined);
+    }
+  })();
+  lazyRenderInFlight.set(key, job);
+  try {
+    await job;
+  } finally {
+    lazyRenderInFlight.delete(key);
+  }
+}
+
 async function pickVariant(key: string, customerId: string | null | undefined): Promise<ScriptBlockRow | null> {
   const blocks = (await prisma.scriptBlock.findMany({
     where: { key, active: true, audioStatus: "RENDERED" },
@@ -324,8 +393,15 @@ async function pickVariant(key: string, customerId: string | null | undefined): 
 
 export const prismaScriptRepository: ScriptRepository = {
   async getActiveBlock(key, opts): Promise<ResolvedScriptAudio | null> {
-    const block = await pickVariant(key, opts?.customerId);
-    if (!block) return null;
+    let block = await pickVariant(key, opts?.customerId);
+    if (!block) {
+      // Render lazy: bloques seed que nunca pasaron por /render quedan PENDING y el
+      // flujo caeria siempre al fallback sintetizado. Se intenta renderizarlos al
+      // vuelo (una vez, con lock anti-estampida) antes de rendirse.
+      await lazyRenderPendingForKey(key).catch(() => undefined);
+      block = await pickVariant(key, opts?.customerId);
+      if (!block) return null;
+    }
     const pcm = hasScriptVars(block.text)
       ? await materializePcm(block, opts?.vars).catch(() => null)
       : await loadBasePcm(block);

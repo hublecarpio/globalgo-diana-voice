@@ -1,30 +1,36 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-// Modulos de los Agentes E y F (en paralelo): se mockean para verificar la
-// logica del router contra los contratos sin depender de sus implementaciones.
-vi.mock("../../src/modules/voice/flow-engine.js", () => ({
-  FlowEngine: class {
-    state = "GANCHO";
-    constructor(public ctx: unknown) {}
-    onCallStart() {
-      return { actions: [], state: "GANCHO" };
+// Modulos de los Agentes E y F (en paralelo): se mockea la CLASE FlowEngine para
+// verificar la logica del router contra los contratos sin depender de su
+// implementacion; parsePromiseDate (funcion pura) se conserva real porque el
+// normalizador de fechas del router se apoya en ella.
+vi.mock("../../src/modules/voice/flow-engine.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/modules/voice/flow-engine.js")>();
+  return {
+    ...actual,
+    FlowEngine: class {
+      state = "GANCHO";
+      constructor(public ctx: unknown) {}
+      onCallStart() {
+        return { actions: [], state: "GANCHO" };
+      }
+      onIntent() {
+        return { actions: [], state: "GANCHO" };
+      }
+      onSilence() {
+        return { actions: [], state: "GANCHO" };
+      }
     }
-    onIntent() {
-      return { actions: [], state: "GANCHO" };
-    }
-    onSilence() {
-      return { actions: [], state: "GANCHO" };
-    }
-  }
-}));
+  };
+});
+const renderTextToPcmMock = vi.hoisted(() =>
+  vi.fn(async (text: string) => ({ pcm: Buffer.from(`render:${text}`, "utf8"), voice: "voz-clonada" })));
 vi.mock("../../src/modules/scripts/script.service.js", () => ({
   prismaScriptRepository: {
     getActiveBlock: vi.fn(async () => null),
     markUsed: vi.fn(async () => undefined)
-  }
-}));
-vi.mock("../../src/modules/voice/openai-audio.service.js", () => ({
-  synthesizeSpeech: vi.fn(async () => ({ audioBase64: Buffer.from("tts").toString("base64") }))
+  },
+  renderTextToPcm: renderTextToPcmMock
 }));
 
 import type { FlowAction, FlowEngineApi, FlowResult } from "../../src/modules/voice/flow.types.js";
@@ -41,9 +47,14 @@ import {
   fallbackTextForKey,
   isFlowMode,
   normalizeIntentName,
+  normalizeScheduledAtArg,
+  normalizeSpokenDateTime,
+  normalizeToolArgs,
   parseValidateIdentityOutput,
   routerToolDefinitions,
+  spokenDateOf,
   spokenNameOf,
+  toolOutputFailed,
   type FlowActionDeps,
   type FlowRouterHost
 } from "../../src/modules/voice/realtime-router.js";
@@ -105,12 +116,20 @@ function makeHost(overrides: Partial<FlowRouterHost> = {}): FlowRouterHost {
 }
 
 function makeEngine(onIntent?: (intent: { name: string; slots?: Record<string, unknown> }) => FlowResult): FlowEngineApi {
-  return {
+  // El mock actualiza `state` al despachar (como el FlowEngine real): el ack de la
+  // clasificacion se emite DESPUES de dispatch con el estado fresco (hallazgo 7).
+  const engine: any = {
     state: "GANCHO",
     onCallStart: vi.fn(() => ({ actions: [{ type: "play", key: "t2.opener" }] as FlowAction[], state: "GANCHO" })),
-    onIntent: vi.fn(onIntent ?? (() => ({ actions: [{ type: "none" }] as FlowAction[], state: "VALIDACION" }))),
     onSilence: vi.fn(() => ({ actions: [] as FlowAction[], state: "GANCHO" }))
-  } as unknown as FlowEngineApi;
+  };
+  const handler = onIntent ?? (() => ({ actions: [{ type: "none" }] as FlowAction[], state: "VALIDACION" as const }));
+  engine.onIntent = vi.fn((intent: { name: string; slots?: Record<string, unknown> }) => {
+    const result = handler(intent);
+    engine.state = result.state;
+    return result;
+  });
+  return engine as FlowEngineApi;
 }
 
 const repoHit = (text = "hola bloque", variant = 2) =>
@@ -208,26 +227,45 @@ describe("buildFlowCustomerContext", () => {
 });
 
 describe("buildFlowVars / applyRouterVars", () => {
-  it("vars habladas: N, Monto y MontoTotal en palabras; fecha desde slots de promesa", () => {
+  const TUESDAY = new Date(2026, 6, 21, 10, 0, 0); // martes 21 de julio de 2026
+
+  it("vars habladas: N, Monto y MontoTotal en palabras; [fecha] normalizada y hablada (hallazgo 8)", () => {
     const ctx = buildFlowCustomerContext(makeSession());
-    const vars = buildFlowVars(ctx, { fecha: "el viernes", monto: 300 });
+    const vars = buildFlowVars(ctx, { fecha: "el viernes", monto: 300 }, TUESDAY);
     expect(vars).toEqual({
       Nombre: "Luis",
       N: "tres",
       Monto: "doscientos cincuenta soles",
       MontoTotal: "setecientos cincuenta soles",
-      fecha: "el viernes",
+      fecha: "viernes veinticuatro de julio", // próxima ocurrencia desde el martes 21
       monto: "trescientos soles"
     });
+    // Fecha no interpretable: se conserva tal cual la dijo.
+    expect(buildFlowVars(ctx, { fecha: "cuando cobre" }, TUESDAY).fecha).toBe("cuando cobre");
+  });
+
+  it("spokenDateOf habla la fecha en español peruano", () => {
+    expect(spokenDateOf(new Date(2026, 6, 24))).toBe("viernes veinticuatro de julio");
+    expect(spokenDateOf(new Date(2026, 0, 1))).toBe("jueves uno de enero");
   });
 
   it("applyRouterVars reemplaza [Var] y placeholders heredados del guion", () => {
     const out = applyRouterVars("Hola [Nombre], pagas [MONTO_PROMETIDO] el [FECHA_PROMETIDA]", {
       Nombre: "Luis",
       monto: "trescientos soles",
-      fecha: "el viernes"
+      fecha: "viernes veinticuatro de julio"
     });
-    expect(out).toBe("Hola Luis, pagas trescientos soles el el viernes");
+    expect(out).toBe("Hola Luis, pagas trescientos soles el viernes veinticuatro de julio");
+  });
+
+  it("sanea la duplicación de artículo: 'el [fecha]' con valor 'el viernes' nunca habla 'el el viernes' (hallazgo 8)", () => {
+    expect(applyRouterVars("Quedamos el [fecha] entonces.", { fecha: "el viernes" }))
+      .toBe("Quedamos el viernes entonces.");
+    expect(applyRouterVars("Cumples el [FECHA_PROMETIDA], ¿ya?", { fecha: "el viernes" }))
+      .toBe("Cumples el viernes, ¿ya?");
+    // Sin artículo previo el valor pasa completo.
+    expect(applyRouterVars("Quedamos para [fecha].", { fecha: "el viernes" }))
+      .toBe("Quedamos para el viernes.");
   });
 });
 
@@ -379,6 +417,36 @@ describe("RealtimeFlowRouter", () => {
     router.dispose();
   });
 
+  it("hallazgo 7: el ack se emite DESPUES de dispatch, con estado e identidad frescos", async () => {
+    const host = makeHost({ runTool: vi.fn(async () => ({ output: JSON.stringify({ valid: true }) })) });
+    const engine = makeEngine((intent) => {
+      if (intent.name === "FECHA_NACIMIENTO") {
+        return { actions: [{ type: "tool", name: "validate_identity", args: { birth_date: String(intent.slots?.fecha ?? "") } }], state: "VALIDACION" };
+      }
+      return { actions: [{ type: "play", key: "t2.situacion" }], state: "SITUACION" };
+    });
+    const router = createRealtimeFlowRouter(makeSession(), host, {
+      engine,
+      repo: { getActiveBlock: repoHit("situacion", 1), markUsed: vi.fn(async () => undefined) },
+      synthesize: vi.fn(async () => PCM)
+    });
+    await router.onFunctionCall({
+      name: "clasificar",
+      call_id: "fresh1",
+      arguments: JSON.stringify({ intent: "FECHA_NACIMIENTO", slots: { fecha: "doce de mayo del noventa" } })
+    });
+    const ack = (host.sendEvent as any).mock.calls.map((c: any[]) => c[0]).find((e: any) => e.item?.type === "function_call_output");
+    const payload = JSON.parse(ack.item.output);
+    // El estado ya avanzo por la reinyeccion de validate_identity y la identidad viaja true.
+    expect(payload.estado).toBe("SITUACION");
+    expect(payload.identidadValidada).toBe(true);
+    // El ack salio despues de encolar el audio del dispatch (no antes).
+    const ackOrder = (host.sendEvent as any).mock.invocationCallOrder[0];
+    const audioOrder = (host.enqueuePcm as any).mock.invocationCallOrder[0];
+    expect(ackOrder).toBeGreaterThan(audioOrder);
+    router.dispose();
+  });
+
   it("PROMESA guarda slots y los pasa como vars a los siguientes bloques", async () => {
     const host = makeHost();
     const getActiveBlock = vi.fn(async (_key: string, _opts?: { customerId?: string | null; vars?: Record<string, string> }) => null);
@@ -395,7 +463,8 @@ describe("RealtimeFlowRouter", () => {
     });
     const opts = getActiveBlock.mock.calls[0]?.[1] as any;
     expect(opts.customerId).toBe("c1");
-    expect(opts.vars.fecha).toBe("el viernes");
+    // "el viernes" viaja normalizada y hablada ("viernes veinticinco de julio").
+    expect(opts.vars.fecha).toMatch(/^viernes /);
     expect(opts.vars.monto).toBe("trescientos soles");
     router.dispose();
   });
@@ -549,6 +618,303 @@ describe("RealtimeFlowRouter", () => {
     await router.onCallStart();
     await router.onResponseDone({ response: { output: [{ type: "message", content: [] }] } });
     expect(router.summary().unclassified).toBe(1);
+    router.dispose();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Hallazgo 1a: normalizador deterministico de fechas/horarios hablados
+// ---------------------------------------------------------------------------
+describe("normalizeSpokenDateTime / normalizeScheduledAtArg", () => {
+  const TUESDAY = new Date(2026, 6, 21, 9, 0, 0); // martes 21 de julio, 9am
+
+  it("entiende relativos, dias de semana y franjas horarias", () => {
+    const t = (said: string) => normalizeSpokenDateTime(said, TUESDAY);
+    expect(t("mañana en la tarde")).toEqual(new Date(2026, 6, 22, 15, 0, 0));
+    expect(t("mañana al mediodía")).toEqual(new Date(2026, 6, 22, 12, 0, 0));
+    expect(t("mañana en la noche")).toEqual(new Date(2026, 6, 22, 19, 0, 0));
+    expect(t("mañana en la mañana")).toEqual(new Date(2026, 6, 22, 10, 0, 0));
+    expect(t("el viernes")).toEqual(new Date(2026, 6, 24, 10, 0, 0)); // sin franja -> 10:00
+    expect(t("el viernes en la tarde")).toEqual(new Date(2026, 6, 24, 15, 0, 0));
+    expect(t("el martes")).toEqual(new Date(2026, 6, 28, 10, 0, 0)); // hoy es martes -> +7
+    expect(t("pasado mañana")).toEqual(new Date(2026, 6, 23, 10, 0, 0));
+    expect(t("hoy")).toEqual(new Date(2026, 6, 21, 10, 0, 0));
+    expect(t("22/07/2026")).toEqual(new Date(2026, 6, 22, 10, 0, 0));
+  });
+
+  it("respeta ISO con hora, nunca agenda en el pasado y devuelve null si no entiende", () => {
+    expect(normalizeSpokenDateTime("2026-07-22T18:30:00-05:00", TUESDAY))
+      .toEqual(new Date("2026-07-22T18:30:00-05:00"));
+    // "hoy en la mañana" dicho a las 4pm: rueda al dia siguiente.
+    const afternoon = new Date(2026, 6, 21, 16, 0, 0);
+    expect(normalizeSpokenDateTime("hoy en la mañana", afternoon)).toEqual(new Date(2026, 6, 22, 10, 0, 0));
+    expect(normalizeSpokenDateTime("", TUESDAY)).toBeNull();
+    expect(normalizeSpokenDateTime("el otro mes", TUESDAY)).toBeNull();
+    expect(normalizeSpokenDateTime(undefined, TUESDAY)).toBeNull();
+  });
+
+  it("normalizeScheduledAtArg: inparseable/vacio cae al default mañana 10:00 y loguea", () => {
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    expect(normalizeScheduledAtArg("mañana en la tarde", TUESDAY, log))
+      .toBe(new Date(2026, 6, 22, 15, 0, 0).toISOString());
+    expect(log.warn).not.toHaveBeenCalled();
+    expect(normalizeScheduledAtArg("", TUESDAY, log)).toBe(new Date(2026, 6, 22, 10, 0, 0).toISOString());
+    expect(normalizeScheduledAtArg("cuando pueda", TUESDAY, log)).toBe(new Date(2026, 6, 22, 10, 0, 0).toISOString());
+    expect(log.warn).toHaveBeenCalledTimes(2);
+  });
+
+  it("normalizeToolArgs: schedule_callback y register_promise reciben ISO, el resto pasa intacto", () => {
+    const sched = normalizeToolArgs("schedule_callback", { scheduled_at: "mañana en la tarde", reason: "x" }, TUESDAY);
+    expect(sched.scheduled_at).toBe(new Date(2026, 6, 22, 15, 0, 0).toISOString());
+    expect(sched.reason).toBe("x");
+    const promise = normalizeToolArgs("register_promise", { promised_date: "el viernes", amount: 300 }, TUESDAY);
+    expect(promise.promised_date).toBe("2026-07-24");
+    // ISO ya normalizada no se toca; otras tools tampoco.
+    expect(normalizeToolArgs("register_promise", { promised_date: "2026-07-23" }, TUESDAY).promised_date).toBe("2026-07-23");
+    const other = { birth_date: "12/05/1990" };
+    expect(normalizeToolArgs("validate_identity", other, TUESDAY)).toBe(other);
+  });
+
+  it("toolOutputFailed detecta ok:false y tolera salidas no JSON", () => {
+    expect(toolOutputFailed(JSON.stringify({ ok: false, error: "x" }))).toBe(true);
+    expect(toolOutputFailed(JSON.stringify({ ok: true }))).toBe(false);
+    expect(toolOutputFailed("no-json")).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Hallazgo 1c: un registro fallido nunca se celebra
+// ---------------------------------------------------------------------------
+describe("applyFlowActions — ok:false en tools de registro", () => {
+  it("register_promise ok:false corta la cadena (sin cierre/hangup) y pide el dato de nuevo", async () => {
+    const getActiveBlock = vi.fn(async () => null);
+    const onToolFailure = vi.fn(async () => [{ type: "speakText", text: "¿Me repites la fecha?" }] as FlowAction[]);
+    const deps = makeDeps({
+      getActiveBlock,
+      runTool: vi.fn(async () => ({ output: JSON.stringify({ ok: false, error: "fecha invalida" }) })),
+      onToolFailure
+    });
+    const { spoke } = await applyFlowActions(
+      [
+        { type: "tool", name: "register_promise", args: { promised_date: "2026-07-22" } },
+        { type: "play", key: "t2.cierre" },
+        { type: "tool", name: "finalizar_llamada", args: {} },
+        { type: "hangup" }
+      ],
+      deps
+    );
+    expect(onToolFailure).toHaveBeenCalledWith("register_promise");
+    expect(deps.synthesize).toHaveBeenCalledWith("¿Me repites la fecha?"); // recuperacion hablada
+    expect(getActiveBlock).not.toHaveBeenCalled(); // el cierre NO sono
+    expect(deps.requestEnd).not.toHaveBeenCalled(); // no colgo como exito
+    expect((deps.runTool as any).mock.calls.map((c: any[]) => c[0])).toEqual(["register_promise"]); // finalizar no corrio
+    expect(spoke).toBe(true);
+  });
+
+  it("schedule_callback ok:false tambien corta la cadena", async () => {
+    const deps = makeDeps({
+      runTool: vi.fn(async (name: string) =>
+        name === "schedule_callback" ? { output: JSON.stringify({ ok: false }) } : { output: "{}" }),
+      onToolFailure: vi.fn(async () => [] as FlowAction[])
+    });
+    await applyFlowActions(
+      [{ type: "tool", name: "schedule_callback", args: { scheduled_at: "mañana" } }, { type: "hangup" }],
+      deps
+    );
+    expect(deps.onToolFailure).toHaveBeenCalledWith("schedule_callback");
+    expect(deps.requestEnd).not.toHaveBeenCalled();
+  });
+
+  it("ok:true sigue la cadena normal (cierre + hangup)", async () => {
+    const deps = makeDeps({ runTool: vi.fn(async () => ({ output: JSON.stringify({ ok: true }) })) });
+    await applyFlowActions(
+      [{ type: "tool", name: "register_promise", args: {} }, { type: "hangup" }],
+      deps
+    );
+    expect(deps.requestEnd).toHaveBeenCalledWith("hangup");
+  });
+
+  it("applyFlowActions normaliza scheduled_at hablado antes de runTool", async () => {
+    const now = new Date(2026, 6, 21, 9, 0, 0);
+    const deps = makeDeps({ now: () => now, runTool: vi.fn(async () => ({ output: "{}" })) });
+    await applyFlowActions(
+      [{ type: "tool", name: "schedule_callback", args: { scheduled_at: "mañana en la tarde", reason: "r" } }],
+      deps
+    );
+    expect(deps.runTool).toHaveBeenCalledWith("schedule_callback", {
+      scheduled_at: new Date(2026, 6, 22, 15, 0, 0).toISOString(),
+      reason: "r"
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Hallazgo 2: el watchdog de silencio no corre mientras el cliente habla
+// ---------------------------------------------------------------------------
+describe("RealtimeFlowRouter — watchdog con speechInProgress", () => {
+  it("un monologo largo del cliente no dispara ¿Sigues ahi? ni el corte", async () => {
+    vi.useFakeTimers();
+    const host = makeHost();
+    const engine = makeEngine();
+    (engine.onCallStart as any) = vi.fn(() => ({ actions: [], state: "GANCHO" }));
+    const router = createRealtimeFlowRouter(makeSession(), host, {
+      engine,
+      repo: { getActiveBlock: vi.fn(async () => null), markUsed: vi.fn(async () => undefined) },
+      synthesize: vi.fn(async () => PCM)
+    });
+    await router.onCallStart();
+    router.onSpeechStarted(); // el cliente empieza a hablar...
+    await vi.advanceTimersByTimeAsync(15_000); // ...y sigue hablando 15s
+    expect(engine.onSilence).not.toHaveBeenCalled();
+    router.onSpeechStopped(); // termino de hablar: ahora si corre el reloj
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(engine.onSilence).toHaveBeenCalledWith(1);
+    router.dispose();
+  });
+
+  it("hallazgo 9: tras onSilence(2) el timer queda detenido definitivamente", async () => {
+    vi.useFakeTimers();
+    const host = makeHost();
+    const engine = makeEngine();
+    (engine.onCallStart as any) = vi.fn(() => ({ actions: [], state: "GANCHO" }));
+    const router = createRealtimeFlowRouter(makeSession(), host, {
+      engine,
+      repo: { getActiveBlock: vi.fn(async () => null), markUsed: vi.fn(async () => undefined) },
+      synthesize: vi.fn(async () => PCM)
+    });
+    await router.onCallStart();
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(engine.onSilence).toHaveBeenCalledWith(2);
+    expect(vi.getTimerCount()).toBe(0); // sin intervalos vivos hasta el dispose
+    router.dispose();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Hallazgo 3: la sintesis de contingencia usa renderTextToPcm (voz + 8k)
+// ---------------------------------------------------------------------------
+describe("RealtimeFlowRouter — defaultSynthesize", () => {
+  it("sin override delega en renderTextToPcm del registro de guiones", async () => {
+    const host = makeHost();
+    const engine = makeEngine();
+    (engine.onCallStart as any) = vi.fn(() => ({
+      actions: [{ type: "speakText", text: "frase de contingencia" }] as FlowAction[],
+      state: "GANCHO"
+    }));
+    const router = createRealtimeFlowRouter(makeSession(), host, {
+      engine,
+      repo: { getActiveBlock: vi.fn(async () => null), markUsed: vi.fn(async () => undefined) }
+      // sin synthesize: se usa defaultSynthesize
+    });
+    await router.onCallStart();
+    expect(renderTextToPcmMock).toHaveBeenCalledWith("frase de contingencia");
+    expect(host.enqueuePcm).toHaveBeenCalledWith(Buffer.from("render:frase de contingencia", "utf8"));
+    router.dispose();
+  });
+
+  it("si renderTextToPcm falla, no encola y loguea", async () => {
+    renderTextToPcmMock.mockRejectedValueOnce(new Error("tts caido"));
+    const host = makeHost();
+    const engine = makeEngine();
+    (engine.onCallStart as any) = vi.fn(() => ({
+      actions: [{ type: "speakText", text: "otra frase" }] as FlowAction[],
+      state: "GANCHO"
+    }));
+    const router = createRealtimeFlowRouter(makeSession(), host, {
+      engine,
+      repo: { getActiveBlock: vi.fn(async () => null), markUsed: vi.fn(async () => undefined) }
+    });
+    await router.onCallStart();
+    expect(host.enqueuePcm).not.toHaveBeenCalled();
+    expect(host.log.error).toHaveBeenCalled();
+    router.dispose();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Hallazgo 4: barge-in de flow con protecciones anti-ruido
+// ---------------------------------------------------------------------------
+describe("RealtimeFlowRouter — gating de barge-in", () => {
+  function makeRouter(hostOverrides: Partial<FlowRouterHost>) {
+    const host = makeHost(hostOverrides);
+    const router = createRealtimeFlowRouter(makeSession(), host, {
+      engine: makeEngine(),
+      repo: { getActiveBlock: vi.fn(async () => null), markUsed: vi.fn(async () => undefined) },
+      synthesize: vi.fn(async () => PCM)
+    });
+    return { host, router };
+  }
+
+  it("sin voz confirmada por el gate (ruido) NO hace flush y cuenta bargeInsIgnored", () => {
+    const now = 100_000;
+    const { host, router } = makeRouter({
+      playbackBusy: vi.fn(() => true),
+      lastSpeechSignalAt: vi.fn(() => now - 5_000), // señal vieja: ruido
+      playingMs: vi.fn(() => 1_000)
+    });
+    router.onSpeechStarted(now);
+    expect(host.flushPlayback).not.toHaveBeenCalled();
+    expect(router.summary().bargeInsIgnored).toBe(1);
+    expect(router.summary().bargeIns).toBe(0);
+    router.dispose();
+  });
+
+  it("con voz confirmada pero reproduccion minima aun no alcanzada, ignora el corte", () => {
+    const now = 100_000;
+    const { host, router } = makeRouter({
+      playbackBusy: vi.fn(() => true),
+      lastSpeechSignalAt: vi.fn(() => now - 100), // voz reciente
+      playingMs: vi.fn(() => 10) // < VOICE_BARGE_IN_MIN_PLAYBACK_MS (120)
+    });
+    router.onSpeechStarted(now);
+    expect(host.flushPlayback).not.toHaveBeenCalled();
+    expect(router.summary().bargeInsIgnored).toBe(1);
+    router.dispose();
+  });
+
+  it("voz confirmada + reproduccion suficiente: flush (barge-in real)", () => {
+    const now = 100_000;
+    const { host, router } = makeRouter({
+      playbackBusy: vi.fn(() => true),
+      lastSpeechSignalAt: vi.fn(() => now - 100),
+      playingMs: vi.fn(() => 500)
+    });
+    router.onSpeechStarted(now);
+    expect(host.flushPlayback).toHaveBeenCalledTimes(1);
+    expect(router.summary().bargeIns).toBe(1);
+    expect(router.summary().bargeInsIgnored).toBe(0);
+    router.dispose();
+  });
+
+  it("host sin accessors (wiring actual): conserva el comportamiento previo (flush directo)", () => {
+    const { host, router } = makeRouter({ playbackBusy: vi.fn(() => true) });
+    router.onSpeechStarted();
+    expect(host.flushPlayback).toHaveBeenCalledTimes(1);
+    router.dispose();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Hallazgo 9: cap FIFO del dedupe de call_ids
+// ---------------------------------------------------------------------------
+describe("RealtimeFlowRouter — cap de processedCallIds", () => {
+  it("mantiene maximo 200 ids: los mas viejos se podan (FIFO) y los recientes siguen deduplicando", async () => {
+    const host = makeHost();
+    const engine = makeEngine();
+    const router = createRealtimeFlowRouter(makeSession(), host, {
+      engine,
+      repo: { getActiveBlock: vi.fn(async () => null), markUsed: vi.fn(async () => undefined) },
+      synthesize: vi.fn(async () => PCM)
+    });
+    for (let i = 0; i < 201; i += 1) {
+      await router.onFunctionCall({ name: "clasificar", call_id: `id-${i}`, arguments: JSON.stringify({ intent: "ACEPTA" }) });
+    }
+    expect((engine.onIntent as any).mock.calls).toHaveLength(201);
+    // id-200 (reciente) sigue dedupe; id-0 fue podado y se reprocesa.
+    await router.onFunctionCall({ name: "clasificar", call_id: "id-200", arguments: JSON.stringify({ intent: "ACEPTA" }) });
+    expect((engine.onIntent as any).mock.calls).toHaveLength(201);
+    await router.onFunctionCall({ name: "clasificar", call_id: "id-0", arguments: JSON.stringify({ intent: "ACEPTA" }) });
+    expect((engine.onIntent as any).mock.calls).toHaveLength(202);
     router.dispose();
   });
 });

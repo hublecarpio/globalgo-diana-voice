@@ -92,20 +92,19 @@ vi.mock("../../src/config/database.js", () => ({
 }));
 
 // ---- mock de TTS: devuelve PCM deterministico "pcm:<texto>" -----------------
-const synthesizeSpeechMock = vi.hoisted(() =>
-  vi.fn(async (input: any) => {
-    const pcm = Buffer.from(`pcm:${input.text}`, "utf8");
-    return {
-      provider: input.provider ?? "cartesia",
-      model: "sonic-2",
-      voice: input.voice ?? "voz-clonada-test",
-      mimeType: "audio/pcm",
-      audioBase64: pcm.toString("base64"),
-      bytes: pcm.length,
-      sampleRate: 8000
-    };
-  })
-);
+const defaultTtsImpl = vi.hoisted(() => async (input: any) => {
+  const pcm = Buffer.from(`pcm:${input.text}`, "utf8");
+  return {
+    provider: input.provider ?? "cartesia",
+    model: "sonic-2",
+    voice: input.voice ?? "voz-clonada-test",
+    mimeType: "audio/pcm",
+    audioBase64: pcm.toString("base64"),
+    bytes: pcm.length,
+    sampleRate: 8000
+  };
+});
+const synthesizeSpeechMock = vi.hoisted(() => vi.fn());
 
 vi.mock("../../src/modules/voice/openai-audio.service.js", () => ({
   synthesizeSpeech: synthesizeSpeechMock
@@ -122,7 +121,8 @@ beforeEach(async () => {
   db.customer = null;
   db.usageClock = 0;
   db.nextId = 1;
-  synthesizeSpeechMock.mockClear();
+  synthesizeSpeechMock.mockReset();
+  synthesizeSpeechMock.mockImplementation(defaultTtsImpl);
   vi.resetModules();
   vi.unstubAllEnvs();
   audioDir = mkdtempSync(join(tmpdir(), "diana-scripts-"));
@@ -255,6 +255,102 @@ describe("rotacion de variantes", () => {
     const resolved = await repo.getActiveBlock("g.unico", { customerId: "cust-1" });
     expect(resolved!.block.variant).toBe(1);
     expect(await repo.getActiveBlock("g.inexistente")).toBeNull();
+  });
+});
+
+describe("renderTextToPcm (hallazgo 3)", () => {
+  it("fuerza cartesia cuando esta configurada y entrega PCM 8k tal cual", async () => {
+    const { pcm } = await svc.renderTextToPcm("hola prueba");
+    expect(pcm.equals(Buffer.from("pcm:hola prueba", "utf8"))).toBe(true);
+    expect(synthesizeSpeechMock).toHaveBeenCalledWith(expect.objectContaining({ provider: "cartesia", responseFormat: "pcm" }));
+  });
+
+  it("decima a 8k cuando el proveedor devuelve 24k (openai sin sampleRate declarado)", async () => {
+    // 6 muestras int16 a 24k -> ratio 3 -> quedan las muestras 0 y 3.
+    const pcm24 = Buffer.alloc(12);
+    [100, 200, 300, 400, 500, 600].forEach((v, i) => pcm24.writeInt16LE(v, i * 2));
+    synthesizeSpeechMock.mockResolvedValueOnce({
+      provider: "openai",
+      model: "tts",
+      voice: "alloy",
+      mimeType: "audio/pcm",
+      audioBase64: pcm24.toString("base64"),
+      bytes: pcm24.length
+      // sin sampleRate: se asume 24000
+    });
+    const { pcm } = await svc.renderTextToPcm("texto largo");
+    expect(pcm.length).toBe(4);
+    expect(pcm.readInt16LE(0)).toBe(100);
+    expect(pcm.readInt16LE(2)).toBe(400);
+  });
+});
+
+describe("renderAllPendingBlocks y render lazy (hallazgo 6)", () => {
+  function seedPending(key: string, text: string, extra: Record<string, unknown> = {}) {
+    const row = {
+      id: `blk-${db.nextId++}`,
+      key,
+      stage: null,
+      etapa: "GLOBAL",
+      variant: 1,
+      text,
+      audioPath: null,
+      audioStatus: "PENDING",
+      voiceId: null,
+      active: true,
+      ...extra
+    };
+    db.blocks.push(row);
+    return row;
+  }
+
+  it("renderAllPendingBlocks: audio para textos planos, plantillas marcadas, fallos reportados", async () => {
+    seedPending("g.uno", "Frase plana uno.");
+    seedPending("t2.situacion", "Mira [Nombre], tienes [N] cuotas.", { stage: 2, etapa: "SITUACION" });
+    seedPending("g.roto", "Frase que revienta.");
+    synthesizeSpeechMock.mockImplementation(async (input: any) => {
+      if (input.text === "Frase que revienta.") throw new Error("tts caido");
+      const pcm = Buffer.from(`pcm:${input.text}`, "utf8");
+      return { provider: "cartesia", model: "sonic-2", voice: "v", mimeType: "audio/pcm", audioBase64: pcm.toString("base64"), bytes: pcm.length, sampleRate: 8000 };
+    });
+
+    const result = await svc.renderAllPendingBlocks();
+    expect(result.rendered).toEqual(["g.uno#1"]);
+    expect(result.skippedTemplates).toEqual(["t2.situacion#1"]);
+    expect(result.failed).toEqual(["g.roto#1"]);
+    expect(db.blocks.find((b) => b.key === "g.uno")!.audioStatus).toBe("RENDERED");
+    expect(db.blocks.find((b) => b.key === "t2.situacion")!.audioStatus).toBe("RENDERED"); // plantilla lista sin TTS
+    expect(db.blocks.find((b) => b.key === "t2.situacion")!.audioPath).toBeNull();
+    expect(db.blocks.find((b) => b.key === "g.roto")!.audioStatus).toBe("FAILED");
+  });
+
+  it("getActiveBlock renderiza al vuelo un bloque seed PENDING sin placeholders", async () => {
+    seedPending("g.lazy", "Frase seed sin render.");
+    const resolved = await svc.prismaScriptRepository.getActiveBlock("g.lazy");
+    expect(resolved).not.toBeNull();
+    expect(resolved!.pcm.equals(Buffer.from("pcm:Frase seed sin render.", "utf8"))).toBe(true);
+    expect(db.blocks.find((b) => b.key === "g.lazy")!.audioStatus).toBe("RENDERED");
+  });
+
+  it("render lazy anti-estampida: llamadas concurrentes comparten un solo render", async () => {
+    seedPending("g.estampida", "Frase concurrente.");
+    const [a, b, c] = await Promise.all([
+      svc.prismaScriptRepository.getActiveBlock("g.estampida"),
+      svc.prismaScriptRepository.getActiveBlock("g.estampida"),
+      svc.prismaScriptRepository.getActiveBlock("g.estampida")
+    ]);
+    expect(a && b && c).toBeTruthy();
+    expect(synthesizeSpeechMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("un bloque FAILED no se reintenta en cada getActiveBlock (render 'una vez')", async () => {
+    seedPending("g.fallido", "Frase imposible.");
+    synthesizeSpeechMock.mockRejectedValueOnce(new Error("tts caido"));
+    expect(await svc.prismaScriptRepository.getActiveBlock("g.fallido")).toBeNull();
+    expect(db.blocks.find((b) => b.key === "g.fallido")!.audioStatus).toBe("FAILED");
+    synthesizeSpeechMock.mockClear();
+    expect(await svc.prismaScriptRepository.getActiveBlock("g.fallido")).toBeNull();
+    expect(synthesizeSpeechMock).not.toHaveBeenCalled();
   });
 });
 

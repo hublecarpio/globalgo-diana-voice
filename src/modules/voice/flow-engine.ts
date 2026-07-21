@@ -17,9 +17,13 @@
 //    o no hay respuesta sugerida, se sustituye por un speakText que no revela nada +
 //    re-pregunta de identidad. Toda PREGUNTA_LIBRE pre-validación termina re-preguntando
 //    la identidad (estado VALIDACION).
-// 3. Fechas/horarios: el motor pasa slots.fecha / slots.horario tal cual (o normalizados
-//    a ISO cuando puede parsearlos); el integrador/IA es responsable de normalizar a ISO
-//    lo que el motor no pudo parsear (schedule_callback exige scheduled_at ISO).
+// 3. Fechas/horarios: las fechas de PROMESA que el motor puede parsear van normalizadas
+//    a ISO; las no parseables se RECHAZAN pidiendo una fecha concreta dentro de 48h
+//    (nunca llegan crudas a register_promise). slots.horario de agendamiento pasa tal
+//    cual: el integrador (router) lo normaliza a ISO antes de schedule_callback.
+// 3b. onToolFailure(tool): si register_promise/schedule_callback devuelven ok:false, el
+//    integrador corta la cadena de acciones y reinyecta aquí; el motor retrocede a un
+//    estado recuperable y pide el dato de nuevo (jamás se celebra un registro fallido).
 // 4. El opener suena UNA sola vez como regla dura. onCallStart lo reproduce; un primer
 //    ALO_REPITE inmediato se interpreta como "no llegó a completarse" y permite UN único
 //    replay. Cualquier otro intent (o un segundo ALO_REPITE) lo marca como completado.
@@ -44,12 +48,29 @@ const NONE: FlowAction = { type: "none" };
 const MAX_PROMISE_DAYS = 2; // 48 horas (brief §10)
 const DEBT_QUESTION_RE = /deud|cuot|mora|monto|cu[aá]nto|debo|debe|pag|vencid|cr[eé]dit|saldo|veh[ií]culo|retenci/i;
 
+/** Dias de semana hablados (sin tildes; el texto se des-acentua antes de comparar). */
+const WEEKDAYS: Record<string, number> = {
+  domingo: 0,
+  lunes: 1,
+  martes: 2,
+  miercoles: 3,
+  jueves: 4,
+  viernes: 5,
+  sabado: 6
+};
+
 const TEXTS = {
   soyDiana: "Soy Diana, del equipo de Global Go.",
   noRevelo: "Es un tema personal de tu cuenta y solo puedo darte el detalle contigo mismo, primero necesito confirmar que hablo con la persona correcta.",
   redirijo: "Buena pregunta, con gusto te lo aclaro, pero primero terminemos de coordinar esto para que quede resuelto hoy.",
   seguimos: "Perfecto, entonces sigamos.",
   promesa48h: "Te entiendo, pero solo puedo registrar compromisos dentro de las próximas cuarenta y ocho horas, máximo pasado mañana. ¿Qué día dentro de ese plazo puedes pagar?",
+  fechaConcreta: "Para dejarlo bien registrado necesito una fecha concreta dentro de las próximas cuarenta y ocho horas. ¿Puedes pagar hoy, mañana o pasado mañana?",
+  promesaNoRegistrada: "Disculpa, tuve un problema registrando tu compromiso. Para dejarlo anotado, ¿me repites qué día exacto puedes pagar?",
+  agendaNoRegistrada: "Disculpa, no logré agendar la llamada. ¿Me repites qué día y en qué horario te queda mejor?",
+  frecuenciaPreValidacion: "Con gusto lo coordinamos, pero primero necesito confirmar que hablo con la persona correcta.",
+  noLlamarPreValidacion: "Entendido, queda registrado; no volveremos a llamar a este número. Que estés bien.",
+  enfermoPreValidacion: "Lamento mucho lo que estás pasando. Voy a coordinar para que una persona del equipo te contacte y pueda ayudarte. Cuídate mucho.",
   votoGenerico: "Mira, te voy a ser honesta. En el sistema veo que en otras ocasiones hemos coordinado pagos que no se han concretado. No me hagas quedar mal con mi jefa, te estoy dando un voto de confianza. ¿Me prometes que esta vez sí vas a cumplir?",
   votoGastado: "Mira, la vez pasada ya coordinamos un pago con un voto de confianza y no se concretó. Esta vez no puedo registrar otro compromiso por teléfono, voy a coordinar para que un asesor del equipo te contacte y lo vean juntos.",
   hostilCierre: "Entiendo, no te quito más tiempo. Que tengas buen día.",
@@ -64,6 +85,13 @@ function addDays(base: Date, days: number): Date {
   const d = new Date(base);
   d.setDate(d.getDate() + days);
   return d;
+}
+
+/** yyyy-mm-dd con componentes LOCALES (toISOString corre el día según el huso). */
+function localIsoDate(d: Date): string {
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${d.getFullYear()}-${mm}-${dd}`;
 }
 
 /** Días calendario entre hoy y la fecha (medianoche a medianoche). */
@@ -87,6 +115,14 @@ export function parsePromiseDate(said: string, now: Date): Date | null {
     const year = Number(dmy[3].length === 2 ? `20${dmy[3]}` : dmy[3]);
     return new Date(year, Number(dmy[2]) - 1, Number(dmy[1]));
   }
+  // Dias de semana ("el viernes", "sábado"): proxima ocurrencia; si hoy es ese dia -> +7.
+  const plain = t.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  for (const [name, weekday] of Object.entries(WEEKDAYS)) {
+    if (!new RegExp(`\\b${name}\\b`).test(plain)) continue;
+    let delta = (weekday - now.getDay() + 7) % 7;
+    if (delta === 0) delta = 7;
+    return addDays(now, delta);
+  }
   return null;
 }
 
@@ -105,6 +141,7 @@ export class FlowEngine implements FlowEngineApi {
   private rechazosCierre = 0;
   private promesaPendiente: PendingPromise = {};
   private lastPromptKey: string;
+  private prevState: FlowStage = "GANCHO"; // estado anterior a la última transición (para recuperar tras un tool fallido)
 
   private readonly now: () => Date;
 
@@ -126,6 +163,32 @@ export class FlowEngine implements FlowEngineApi {
     if (this._state === "FIN") return { actions: [NONE], state: "FIN" };
     if (occurrence === 1) return this.stay([play("g.sigues_ahi")]);
     return this.go([play("g.corte_llamada"), HANGUP], "FIN");
+  }
+
+  /**
+   * Protocolo con el integrador (hallazgo 1c): si register_promise o
+   * schedule_callback devolvieron ok:false, el router NO ejecuta el resto de la
+   * cadena (cierre/finalizar/hangup) y llama aquí. El motor sale de FIN, vuelve a
+   * un estado donde puede recibir la nueva fecha/horario y pide el dato de nuevo.
+   * NUNCA se celebra un registro fallido.
+   */
+  onToolFailure(toolName: string): FlowResult {
+    if (toolName === "register_promise") {
+      // La promesa NO quedó registrada: se descarta la fecha pendiente (podía ser el
+      // dato inválido) y se vuelve a CIERRE, que sabe manejar PROMESA/ACEPTA/RECHAZA.
+      this.promesaPendiente = {};
+      this.esperandoVoto = false;
+      return this.go([speak(TEXTS.promesaNoRegistrada)], "CIERRE");
+    }
+    if (toolName === "schedule_callback") {
+      // El agendamiento falló: se vuelve al estado previo a FIN y se re-arma la
+      // espera de horario (ACEPTA/OCUPADO_LUEGO con horario reintentan la tool).
+      const back = this._state === "FIN" && this.prevState !== "FIN" ? this.prevState : this._state;
+      this.esperandoAgendaRobot = true;
+      this.ocupadoPreguntado = true;
+      return this.go([speak(TEXTS.agendaNoRegistrada)], back === "FIN" ? "CIERRE" : back);
+    }
+    return { actions: [NONE], state: this._state };
   }
 
   onIntent(intent: FlowIntent): FlowResult {
@@ -361,6 +424,37 @@ export class FlowEngine implements FlowEngineApi {
   }
 
   private handleGlobal(intent: FlowIntent): FlowResult | null {
+    // Pre-validación (GANCHO/VALIDACION) el interlocutor NO está validado: los bloques
+    // g.frecuencia / g.no_llamar / g.enfermo mencionan deuda, mora o gestor y NO deben
+    // sonar. Se responde neutro sin revelar nada; el registro legal (do-not-call,
+    // escalamiento) sí se honra.
+    const preValidacion = this._state === "GANCHO" || this._state === "VALIDACION";
+    if (preValidacion) {
+      switch (intent.name) {
+        case "FRECUENCIA_OTRA":
+          return this.go([speak(TEXTS.frecuenciaPreValidacion), play(this.k("identidad"))], "VALIDACION");
+        case "NO_LLAMAR":
+          return this.go(
+            [
+              speak(TEXTS.noLlamarPreValidacion),
+              tool("mark_do_not_call", { reason: "Cliente solicito no recibir llamadas" }),
+              HANGUP
+            ],
+            "FIN"
+          );
+        case "ENFERMO_SIN_TRABAJO":
+          return this.go(
+            [
+              speak(TEXTS.enfermoPreValidacion),
+              tool("escalate_human", { reason: "Cliente enfermo o sin trabajo (sin validar identidad)", priority: "ALTA" }),
+              HANGUP
+            ],
+            "FIN"
+          );
+        default:
+          break;
+      }
+    }
     switch (intent.name) {
       case "ROBOT":
         // g.robot ya incluye la honestidad funcional + oferta de agendar humano; el sistema
@@ -500,11 +594,18 @@ export class FlowEngine implements FlowEngineApi {
 
     if (fecha) {
       const parsed = parsePromiseDate(fecha, this.now());
-      if (parsed && diffCalendarDays(this.now(), parsed) > MAX_PROMISE_DAYS) {
+      if (!parsed) {
+        // Fecha no interpretable ("el otro mes", "cuando cobre"): NO se deja pasar al
+        // registro; se pide una fecha concreta dentro de la política de 48h y se queda
+        // esperando una nueva PROMESA.
+        if (monto !== undefined) this.promesaPendiente.monto = monto;
+        return this.stay([speak(TEXTS.fechaConcreta)]);
+      }
+      if (diffCalendarDays(this.now(), parsed) > MAX_PROMISE_DAYS) {
         // Promesa fuera de las 48h: se rechaza y se queda esperando una nueva PROMESA.
         return this.stay([speak(TEXTS.promesa48h)]);
       }
-      this.promesaPendiente.fecha = parsed ? parsed.toISOString().slice(0, 10) : fecha;
+      this.promesaPendiente.fecha = localIsoDate(parsed);
     }
     if (monto !== undefined) this.promesaPendiente.monto = monto;
 
@@ -568,7 +669,10 @@ export class FlowEngine implements FlowEngineApi {
   }
 
   private go(actions: FlowAction[], state: FlowStage): FlowResult {
-    if (state !== this._state) this.inaudibles = 0;
+    if (state !== this._state) {
+      this.inaudibles = 0;
+      this.prevState = this._state;
+    }
     this._state = state;
     for (const a of actions) {
       if (a.type === "play" && /^t[1-4]\./.test(a.key)) this.lastPromptKey = a.key;
@@ -629,17 +733,18 @@ const FLOW_TABLE = {
   },
   "políticaPromesas(§10)": {
     "fecha > 48h": "speakText pidiendo fecha dentro de 48h; queda en el mismo estado esperando nueva PROMESA",
+    "fecha no parseable": "speakText pidiendo fecha concreta (hoy/mañana/pasado mañana); queda en el mismo estado esperando nueva PROMESA",
     "brokenPromisesCount>=2 y voto disponible": "S2: play t2.voto; otros tramos: speakText equivalente; al ACEPTA/PROMESA: register_promise {trust_vote} + cierre + finalizar → FIN; al RECHAZA: register EVASIVO + escalate + hangup",
     "trustVoteUsed": "speakText recordatorio de incumplimiento + escalate_human ALTA + cierre + hangup → FIN",
     normal: "tool register_promise {promised_date, amount} + cierre hablado + finalizar_llamada → FIN"
   },
   globales: {
     ROBOT: "play g.robot; luego ACEPTA/OCUPADO_LUEGO → schedule_callback + hangup → FIN; RECHAZA → sigue el flujo",
-    NO_LLAMAR: "g.no_llamar + mark_do_not_call + hangup → FIN",
+    NO_LLAMAR: "post-validación: g.no_llamar + mark_do_not_call + hangup → FIN; pre-validación (GANCHO/VALIDACION): acuse breve SIN detalles + mark_do_not_call + hangup → FIN",
     HUMANO: "speakText breve + escalate_human + hangup → FIN",
-    ENFERMO_SIN_TRABAJO: "g.enfermo + escalate_human ALTA + hangup → FIN",
+    ENFERMO_SIN_TRABAJO: "post-validación: g.enfermo + escalate_human ALTA + hangup → FIN; pre-validación: speakText empático neutro + escalate_human ALTA + hangup → FIN",
     HOSTIL: "speakText cierre respetuoso + register_non_payment_reason HOSTIL + hangup → FIN",
-    FRECUENCIA_OTRA: "play g.frecuencia (mismo estado)",
+    FRECUENCIA_OTRA: "post-validación: play g.frecuencia (mismo estado); pre-validación: speakText neutro + re-pregunta identidad → VALIDACION",
     OCUPADO_LUEGO: "sin horario: g.ocupado (pregunta); con horario o 2da vez: schedule_callback [+ update_whatsapp_phone] + hangup → FIN",
     BUZON: "g.buzon + finalizar_llamada → FIN",
     PREGUNTA_LIBRE: "speakText slots.respuestaSugerida (generada por el router IA); pre-validación se bloquea si toca deuda",
