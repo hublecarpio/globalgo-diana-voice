@@ -9,6 +9,7 @@ import { smsAdapter } from "../sms/sms.adapter.js";
 import { whatsappAdapter } from "../whatsapp/whatsapp.adapter.js";
 import { WhatsappTemplate } from "../../shared/domain/enums.js";
 import { normalizeOutboundPhoneNumber, originateAsteriskCall } from "../asterisk/ami.client.js";
+import * as callcenterAudit from "../callcenter/callcenter.audit.js";
 import { prepareRealtimeSession, takePreparedRealtimeSession } from "./realtime-session.js";
 import { getVoiceProvider } from "./voice-provider.js";
 import { getVoiceProviderStatus } from "./openai-audio.service.js";
@@ -616,6 +617,13 @@ export async function finishVoiceSession(sessionId: string, status = "COMPLETED"
       }
     });
   }
+  // Auditoria de call center: cierra el CallAttempt correlacionado por sessionId
+  // (no-op si la sesion no es de una campana/puente).
+  callcenterAudit.markEndedBySession(sessionId, {
+    endedAt: new Date(),
+    durationSeconds: Math.max(1, Math.round((Date.now() - session.startedAt.getTime()) / 1000)),
+    hangupCause: status
+  }).catch(() => undefined);
   await scheduleRetryForFinishedSession(sessionId).catch(() => undefined);
   return session;
 }

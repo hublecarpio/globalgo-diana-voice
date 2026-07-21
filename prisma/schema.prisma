@@ -483,6 +483,59 @@ model ScriptUsage {
   @@map("script_usages")
 }
 
+/// Auditoria persistente de campanas de call center (marcador bulk + puente a
+/// operador). Un CampaignRun agrupa los CallAttempt (uno por numero marcado) con
+/// su desenlace completo, para el dashboard de control. El id del run es el mismo
+/// id "cc-<uuid>" que expone el servicio de callcenter (no es UUID de Postgres).
+model CampaignRun {
+  id             String        @id
+  name           String?
+  mode           String        @default("transfer_first_answer")
+  operatorNumber String?       @map("operator_number")
+  requestedBy    String?       @map("requested_by")
+  status         String        @default("RUNNING")
+  createdAt      DateTime      @default(now()) @map("created_at")
+  updatedAt      DateTime      @updatedAt @map("updated_at")
+  attempts       CallAttempt[]
+
+  @@index([status])
+  @@map("campaign_runs")
+}
+
+/// Un intento de llamada auditado: desde QUEUED hasta su desenlace terminal
+/// (ANSWERED/NO_ANSWER/BUSY/FAILED/CANCELLED) con marcas de contestado,
+/// transferido al operador, causa de colgado y duracion. Se correlaciona con la
+/// VoiceSession via sessionId.
+model CallAttempt {
+  id               String       @id @default(uuid()) @db.Uuid
+  campaignRunId    String?      @map("campaign_run_id")
+  customerId       String?      @map("customer_id") @db.Uuid
+  sessionId        String?      @map("session_id")
+  callId           String?      @map("call_id") @db.Uuid
+  phone            String
+  dialResult       String       @default("QUEUED") @map("dial_result")
+  answered         Boolean      @default(false)
+  answeredAt       DateTime?    @map("answered_at")
+  transferred      Boolean      @default(false)
+  transferredAt    DateTime?    @map("transferred_at")
+  transferResult   String?      @map("transfer_result")
+  operatorAnswered Boolean      @default(false) @map("operator_answered")
+  hangupCause      String?      @map("hangup_cause")
+  ringStartedAt    DateTime?    @map("ring_started_at")
+  endedAt          DateTime?    @map("ended_at")
+  durationSeconds  Int?         @map("duration_seconds")
+  reason           String?
+  meta             Json?
+  createdAt        DateTime     @default(now()) @map("created_at")
+  updatedAt        DateTime     @updatedAt @map("updated_at")
+  campaignRun      CampaignRun? @relation(fields: [campaignRunId], references: [id])
+
+  @@index([campaignRunId])
+  @@index([sessionId])
+  @@index([dialResult])
+  @@map("call_attempts")
+}
+
 model QualityReview {
   id                   String   @id @default(uuid()) @db.Uuid
   callId               String   @map("call_id") @db.Uuid

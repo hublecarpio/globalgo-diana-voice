@@ -14,6 +14,7 @@ import { RealtimeCallSession, takePreparedRealtimeSession } from "../voice/realt
 import { notifyBulkSessionAttached } from "../voice/bulk-dialer.js";
 import { closeSession as closeListenSession, tapInbound } from "../voice/live-listen.js";
 import { redirectSessionToOperator } from "./ami.client.js";
+import * as callcenterAudit from "../callcenter/callcenter.audit.js";
 
 type AudioSocketState = {
   server?: net.Server;
@@ -272,11 +273,16 @@ function processFramedBuffer(socket: net.Socket, chunk: Buffer, state: Connectio
           // Call center bulk: si la sesion pertenece a un grupo, la primera en
           // contestar se puentea al operador humano; las demas se cortan.
           const bulkDecision = notifyBulkSessionAttached(state.sessionId);
+          if (bulkDecision) {
+            // Auditoria: el cliente contesto (attach = ANSWERED).
+            callcenterAudit.markAnsweredBySession(state.sessionId).catch(() => undefined);
+          }
           if (bulkDecision === "transfer") {
             const result = await redirectSessionToOperator(state.sessionId).catch((error: any) => ({
               ok: false as const, message: error?.message ?? "redirect fallo"
             }));
             logger.info({ sessionId: state.sessionId, result }, "Bulk dialer: puente al operador");
+            callcenterAudit.markTransferredBySession(state.sessionId, result).catch(() => undefined);
             if (result.ok) {
               // El Redirect saca el canal de AudioSocket: no enviar frame de
               // terminacion (mataria la llamada); cerrar solo nuestro lado.
@@ -289,6 +295,8 @@ function processFramedBuffer(socket: net.Socket, chunk: Buffer, state: Connectio
             // Sin puente posible: continuar con el flujo normal de DIANA.
           } else if (bulkDecision === "hangup") {
             logger.info({ sessionId: state.sessionId }, "Bulk dialer: grupo ya atendido; cortando llamada");
+            // Auditoria: perdedor de la carrera (contesto pero se cancela).
+            callcenterAudit.markResultBySession(state.sessionId, "CANCELLED", { answered: true }).catch(() => undefined);
             takePreparedRealtimeSession(state.sessionId)?.disposePrepared("bulk_hangup");
             state.finished = true;
             finishVoiceSession(state.sessionId, "COMPLETED").catch((error) => logger.error({ error }, "Bulk hangup finish failed"));

@@ -81,7 +81,7 @@ function readAmiResponse(socket: net.Socket, timeoutMs = 8_000) {
   });
 }
 
-async function connectAmi(timeoutMs = 5_000) {
+async function connectAmi(timeoutMs = 5_000, events: "on" | "off" = "off") {
   const socket = net.createConnection({ host: env.ASTERISK_AMI_HOST, port: env.ASTERISK_AMI_PORT });
   await new Promise<void>((resolve, reject) => {
     const timeout = setTimeout(() => {
@@ -109,7 +109,7 @@ async function connectAmi(timeoutMs = 5_000) {
     Action: "Login",
     Username: env.ASTERISK_AMI_USERNAME,
     Secret: env.ASTERISK_AMI_PASSWORD,
-    Events: "off",
+    Events: events,
     ActionID: `login-${randomUUID()}`
   });
   const login = await readAmiResponse(socket);
@@ -118,6 +118,16 @@ async function connectAmi(timeoutMs = 5_000) {
     throw new Error(login.message || "Login AMI rechazado");
   }
   return socket;
+}
+
+/**
+ * Conexion AMI dedicada de SOLO LECTURA de eventos (Login con Events: on) para el
+ * listener de ciclo de vida (ami-events.ts). Separada de las conexiones de accion
+ * (originate/redirect/getvar) que usan Events: off para no mezclar el stream de
+ * eventos con las respuestas de accion.
+ */
+export function connectAmiEventStream(timeoutMs = 5_000) {
+  return connectAmi(timeoutMs, "on");
 }
 
 export async function checkAsteriskAmiStatus() {

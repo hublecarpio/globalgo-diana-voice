@@ -6,12 +6,30 @@ vi.mock("../../src/config/database.js", () => ({ prisma: prismaMock }));
 const bulkMock = vi.hoisted(() => ({ startBulkDial: vi.fn(), bulkGroupStatus: vi.fn() }));
 vi.mock("../../src/modules/voice/bulk-dialer.js", () => bulkMock);
 
+// La capa de auditoria (DB) se mockea: estas pruebas cubren la logica de memoria
+// (resolucion de cartera, reconciliacion, ganador unico). getCampaignRunWithItems
+// devuelve null para forzar el mapeo desde el estado en memoria.
+const auditMock = vi.hoisted(() => ({
+  createCampaignRun: vi.fn(async () => ({ id: "run" })),
+  createCallAttempt: vi.fn(async () => ({ id: "att" })),
+  markAttemptRinging: vi.fn(async () => undefined),
+  markAttemptFailed: vi.fn(async () => undefined),
+  updateAttempt: vi.fn(async () => undefined),
+  getCampaignRunWithItems: vi.fn(async () => null),
+  listCampaignRuns: vi.fn(async () => []),
+  listCallAttempts: vi.fn(async () => []),
+  markCampaignRunDone: vi.fn(async () => undefined),
+  mapDialResultToDashboardStatus: vi.fn()
+}));
+vi.mock("../../src/modules/callcenter/callcenter.audit.js", () => auditMock);
+
 import { bridgeSingle, createCampaign, getCampaign } from "../../src/modules/callcenter/callcenter.service.js";
 
 beforeEach(() => {
   prismaMock.customer.findFirst.mockReset();
   bulkMock.startBulkDial.mockReset();
   bulkMock.bulkGroupStatus.mockReset();
+  auditMock.getCampaignRunWithItems.mockResolvedValue(null);
 });
 
 describe("callcenter createCampaign", () => {
@@ -35,7 +53,7 @@ describe("callcenter createCampaign", () => {
     }));
 
     bulkMock.bulkGroupStatus.mockReturnValue({ done: false, winnerSessionId: null, sessions: ["s1", "s4"] });
-    const campaign = getCampaign(id)!;
+    const campaign = (await getCampaign(id))!;
     const byPhone = Object.fromEntries(campaign.items.map((item) => [item.phone, item.status]));
 
     expect(byPhone["111"]).toBe("RINGING");
@@ -60,7 +78,7 @@ describe("callcenter createCampaign", () => {
     const { id } = await createCampaign({ phones: ["111", "222"] });
 
     bulkMock.bulkGroupStatus.mockReturnValue({ done: true, winnerSessionId: "s2", sessions: ["s1", "s2"] });
-    const campaign = getCampaign(id)!;
+    const campaign = (await getCampaign(id))!;
     const byPhone = Object.fromEntries(campaign.items.map((item) => [item.phone, item.status]));
 
     expect(byPhone["222"]).toBe("ANSWERED_TRANSFERRED");
@@ -73,7 +91,7 @@ describe("callcenter createCampaign", () => {
 
     const { id } = await createCampaign({ phones: ["111"] });
     bulkMock.bulkGroupStatus.mockReturnValue({ done: false, winnerSessionId: null, sessions: [] });
-    const campaign = getCampaign(id)!;
+    const campaign = (await getCampaign(id))!;
 
     expect(campaign.items[0].status).toBe("FAILED");
   });

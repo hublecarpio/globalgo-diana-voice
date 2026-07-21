@@ -28,6 +28,8 @@ const prismaMock = vi.hoisted(() => {
     voiceTurn: delegate(),
     campaign: delegate(),
     campaignCustomer: delegate(),
+    campaignRun: delegate(),
+    callAttempt: delegate(),
     call: delegate(),
     callEvent: delegate(),
     callTurn: delegate(),
@@ -86,6 +88,8 @@ function resetPrismaMock() {
   prismaMock.outboxEvent.aggregate.mockResolvedValue({ _sum: { retries: 0 } });
   prismaMock.qualityReview.aggregate.mockResolvedValue({ _avg: { score: 0 } });
   prismaMock.qualityReview.count.mockResolvedValue(0);
+  prismaMock.campaignRun.findMany.mockResolvedValue([]);
+  prismaMock.callAttempt.findMany.mockResolvedValue([]);
   portfolioMock.query.mockResolvedValue({
     items: [],
     pagination: { page: 1, pageSize: 50, totalItems: 0, totalPages: 1 },
@@ -521,6 +525,45 @@ describe("DIANA API", () => {
     expect(response.json().whatsapp.status).toBe("SENT");
     expect(prismaMock.call.create).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ callResult: "PAYMENT_PROMISE", detectedIntent: "PROMETE_PAGAR" })
+    }));
+    await app.close();
+  });
+
+  it("exposes callcenter audit history endpoints from DB", async () => {
+    const app = await makeApp();
+    prismaMock.campaignRun.findMany.mockResolvedValue([
+      {
+        id: "cc-run-1",
+        name: "QA",
+        mode: "transfer_first_answer",
+        operatorNumber: "51992544801",
+        requestedBy: "callcenter",
+        status: "RUNNING",
+        createdAt: new Date("2026-07-21T10:00:00.000Z"),
+        updatedAt: new Date("2026-07-21T10:00:00.000Z"),
+        attempts: [
+          { dialResult: "ANSWERED", transferred: true },
+          { dialResult: "NO_ANSWER", transferred: false }
+        ]
+      }
+    ]);
+    prismaMock.callAttempt.findMany.mockResolvedValue([
+      { id: "att-1", campaignRunId: "cc-run-1", phone: "999", dialResult: "ANSWERED", transferred: true }
+    ]);
+
+    const campaigns = await app.inject({ method: "GET", url: "/callcenter/campaigns" });
+    expect(campaigns.statusCode).toBe(200);
+    const run = campaigns.json().campaigns[0];
+    expect(run.id).toBe("cc-run-1");
+    expect(run.total).toBe(2);
+    expect(run.counts.ANSWERED_TRANSFERRED).toBe(1);
+    expect(run.counts.NO_ANSWER).toBe(1);
+
+    const calls = await app.inject({ method: "GET", url: "/callcenter/calls?campaignRunId=cc-run-1" });
+    expect(calls.statusCode).toBe(200);
+    expect(calls.json().attempts[0].id).toBe("att-1");
+    expect(prismaMock.callAttempt.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { campaignRunId: "cc-run-1" }
     }));
     await app.close();
   });

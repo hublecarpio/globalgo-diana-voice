@@ -1401,12 +1401,27 @@ export async function buildApp() {
     return createCampaign(body);
   });
 
+  app.get("/callcenter/campaigns", async (request) => {
+    const { limit } = z.object({ limit: z.coerce.number().int().min(1).max(200).optional() }).parse(request.query);
+    const { listCampaigns } = await import("./modules/callcenter/callcenter.service.js");
+    return { campaigns: await listCampaigns(limit) };
+  });
+
   app.get("/callcenter/campaigns/:id", async (request) => {
     const { id } = z.object({ id: z.string().min(1) }).parse(request.params);
     const { getCampaign } = await import("./modules/callcenter/callcenter.service.js");
-    const campaign = getCampaign(id);
+    const campaign = await getCampaign(id);
     if (!campaign) throw new HttpError(404, "Campana no encontrada");
     return campaign;
+  });
+
+  app.get("/callcenter/calls", async (request) => {
+    const { campaignRunId, limit } = z.object({
+      campaignRunId: z.string().min(1).optional(),
+      limit: z.coerce.number().int().min(1).max(500).optional()
+    }).parse(request.query);
+    const { listAttempts } = await import("./modules/callcenter/callcenter.service.js");
+    return { attempts: await listAttempts({ campaignRunId, limit }) };
   });
 
   app.post("/callcenter/test-bridge", async (request) => {

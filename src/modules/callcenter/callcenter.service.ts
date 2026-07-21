@@ -4,6 +4,7 @@ import { env } from "../../config/env.js";
 import { logger } from "../../config/logger.js";
 import { HttpError } from "../../shared/errors/http-error.js";
 import { bulkGroupStatus, startBulkDial } from "../voice/bulk-dialer.js";
+import * as audit from "./callcenter.audit.js";
 
 /**
  * Servicio de call center para el dashboard de supervision (QA). Envuelve el
@@ -34,6 +35,8 @@ type CampaignItem = {
   status: CampaignItemStatus;
   reason?: string;
   ringStartedAt?: number;
+  /** id del CallAttempt persistido (para cablear los desenlaces a DB). */
+  attemptId?: string;
 };
 
 type CampaignState = {
@@ -75,19 +78,34 @@ export async function createCampaign(input: {
   const items: CampaignItem[] = [];
   const eligibleCustomerIds: string[] = [];
 
+  // CampaignRun de auditoria (best-effort: si la DB falla seguimos en memoria).
+  await audit.createCampaignRun({
+    id,
+    name: input.name,
+    mode: "transfer_first_answer",
+    operatorNumber: input.operatorNumber,
+    requestedBy: "callcenter"
+  });
+
   for (const raw of input.phones) {
     const phone = raw.trim();
     if (!phone) continue;
     const customer = await resolveCustomer(phone);
     if (!customer) {
-      items.push({ phone, status: "FAILED", reason: "no registrado" });
+      const item: CampaignItem = { phone, status: "FAILED", reason: "no registrado" };
+      item.attemptId = (await audit.createCallAttempt({ campaignRunId: id, phone, dialResult: "FAILED", reason: "no registrado" }))?.id;
+      items.push(item);
       continue;
     }
     if (customer.doNotCall || customer.askedIfRobot) {
-      items.push({ phone, customerId: customer.id, status: "FAILED", reason: "no contactable por bot" });
+      const item: CampaignItem = { phone, customerId: customer.id, status: "FAILED", reason: "no contactable por bot" };
+      item.attemptId = (await audit.createCallAttempt({ campaignRunId: id, customerId: customer.id, phone, dialResult: "FAILED", reason: "no contactable por bot" }))?.id;
+      items.push(item);
       continue;
     }
-    items.push({ phone, customerId: customer.id, status: "QUEUED" });
+    const item: CampaignItem = { phone, customerId: customer.id, status: "QUEUED" };
+    item.attemptId = (await audit.createCallAttempt({ campaignRunId: id, customerId: customer.id, phone, dialResult: "QUEUED" }))?.id;
+    items.push(item);
     eligibleCustomerIds.push(customer.id);
   }
 
@@ -115,6 +133,7 @@ export async function createCampaign(input: {
             item.sessionId = originated.sessionId;
             item.status = "RINGING";
             item.ringStartedAt = now;
+            await audit.markAttemptRinging({ attemptId: item.attemptId, sessionId: originated.sessionId, ringStartedAt: new Date(now) });
           }
         }
       }
@@ -123,6 +142,7 @@ export async function createCampaign(input: {
           if (item.customerId === failure.customerId && item.status === "QUEUED") {
             item.status = "FAILED";
             item.reason = failure.error;
+            await audit.markAttemptFailed({ attemptId: item.attemptId, reason: failure.error });
           }
         }
       }
@@ -134,6 +154,7 @@ export async function createCampaign(input: {
         if (item.status === "QUEUED") {
           item.status = "FAILED";
           item.reason = reason;
+          await audit.markAttemptFailed({ attemptId: item.attemptId, reason });
         }
       }
       logger.warn({ error: reason, campaignId: id }, "callcenter: startBulkDial fallo");
@@ -149,13 +170,15 @@ export async function createCampaign(input: {
  * seguian timbrando pasan a CANCELLED; sin ganador, un item que supero el ring
  * timeout se marca NO_ANSWER.
  */
-function reconcile(campaign: CampaignState) {
-  if (!campaign.groupId) return;
+function reconcile(campaign: CampaignState): CampaignItem[] {
+  const transitioned: CampaignItem[] = [];
+  if (!campaign.groupId) return transitioned;
   const status = bulkGroupStatus(campaign.groupId);
   const now = Date.now();
   const ringDeadline = env.CALLCENTER_RING_TIMEOUT_MS + NO_ANSWER_SLACK_MS;
   for (const item of campaign.items) {
     if (!item.sessionId || TERMINAL.includes(item.status)) continue;
+    const before = item.status;
     if (status?.winnerSessionId === item.sessionId) {
       item.status = "ANSWERED_TRANSFERRED";
     } else if (status?.done) {
@@ -163,24 +186,75 @@ function reconcile(campaign: CampaignState) {
     } else if (item.ringStartedAt && now - item.ringStartedAt > ringDeadline) {
       item.status = "NO_ANSWER";
     }
+    if (item.status !== before) transitioned.push(item);
+  }
+  return transitioned;
+}
+
+/**
+ * Persiste en DB las transiciones que la reconciliacion en memoria decidio
+ * (ganador/perdedor/timeout). Es la red de seguridad cuando el listener AMI no
+ * esta activo: la fuente primaria de ANSWERED/transferido sigue siendo el
+ * cableado de AudioSocket por sessionId.
+ */
+async function persistTransitions(items: CampaignItem[]) {
+  for (const item of items) {
+    if (!item.attemptId) continue;
+    if (item.status === "ANSWERED_TRANSFERRED") {
+      await audit.updateAttempt(item.attemptId, { answered: true, transferred: true, transferredAt: new Date(), operatorAnswered: true });
+    } else if (item.status === "CANCELLED") {
+      await audit.updateAttempt(item.attemptId, { dialResult: "CANCELLED", endedAt: new Date() });
+    } else if (item.status === "NO_ANSWER") {
+      await audit.updateAttempt(item.attemptId, { dialResult: "NO_ANSWER", endedAt: new Date() });
+    }
   }
 }
 
-export function getCampaign(id: string): {
+export async function getCampaign(id: string): Promise<{
   id: string;
   name?: string;
   operatorNumber?: string;
   items: Array<{ phone: string; status: CampaignItemStatus; sessionId?: string }>;
-} | null {
+} | null> {
   const campaign = campaigns.get(id);
+  if (campaign) {
+    const transitioned = reconcile(campaign);
+    if (transitioned.length > 0) await persistTransitions(transitioned);
+  }
+
+  // Fuente de verdad para el dashboard: la DB. La memoria solo dirige la
+  // reconciliacion en vivo; si el run existe en DB se mapea desde ahi.
+  const run = await audit.getCampaignRunWithItems(id);
+  if (run) {
+    return {
+      id: run.id,
+      name: run.name ?? undefined,
+      operatorNumber: run.operatorNumber ?? undefined,
+      items: run.attempts.map((attempt) => ({
+        phone: attempt.phone,
+        status: audit.mapDialResultToDashboardStatus(attempt),
+        sessionId: attempt.sessionId ?? undefined
+      }))
+    };
+  }
+
   if (!campaign) return null;
-  reconcile(campaign);
   return {
     id: campaign.id,
     name: campaign.name,
     operatorNumber: campaign.operatorNumber,
     items: campaign.items.map((item) => ({ phone: item.phone, status: item.status, sessionId: item.sessionId }))
   };
+}
+
+/** Lista de runs recientes con contadores por estado, para el panel de control. */
+export async function listCampaigns(limit = 50) {
+  return audit.listCampaignRuns(limit);
+}
+
+/** Intentos detallados de auditoria (tabla), filtrables por run. */
+export async function listAttempts(input: { campaignRunId?: string; limit?: number }) {
+  return audit.listCallAttempts(input);
 }
 
 /**
@@ -194,6 +268,13 @@ export async function bridgeSingle(input: { phone: string; operatorNumber?: stri
   if (!customer) throw new HttpError(404, "Numero no registrado en la cartera");
   if (customer.doNotCall || customer.askedIfRobot) throw new HttpError(409, "El cliente no puede recibir llamadas del bot");
 
+  const attempt = await audit.createCallAttempt({
+    customerId: customer.id,
+    phone,
+    dialResult: "QUEUED",
+    meta: { source: "callcenter-test-bridge" }
+  });
+
   const result = await startBulkDial({
     customerIds: [customer.id],
     mode: "transfer_first_answer",
@@ -201,7 +282,9 @@ export async function bridgeSingle(input: { phone: string; operatorNumber?: stri
   });
   const originated = result.originated[0];
   if (!originated) {
+    await audit.markAttemptFailed({ attemptId: attempt?.id, reason: result.failed[0]?.error ?? "No se pudo originar la llamada" });
     throw new HttpError(502, result.failed[0]?.error ?? "No se pudo originar la llamada");
   }
+  await audit.markAttemptRinging({ attemptId: attempt?.id, sessionId: originated.sessionId });
   return { sessionId: originated.sessionId };
 }
