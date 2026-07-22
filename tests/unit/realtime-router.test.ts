@@ -208,7 +208,8 @@ describe("buildFlowCustomerContext", () => {
       totalOverdueAmount: 750,
       currentOverdueInstallments: 3,
       brokenPromisesCount: 2,
-      trustVoteUsed: false
+      trustVoteUsed: false,
+      mode: "collections"
     });
   });
 
