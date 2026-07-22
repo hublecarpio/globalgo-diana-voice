@@ -580,3 +580,39 @@ describe("FlowEngine — objeciones y ramas restantes", () => {
     expect(table.eventos.onCallStart).toContain("opener");
   });
 });
+
+describe("FlowEngine modo screen_transfer (warm transfer)", () => {
+  it("tras validar identidad, transfiere al operador en vez de cobrar", async () => {
+    const { FlowEngine } = await import("../../src/modules/voice/flow-engine.js");
+    const ctx = {
+      customerId: "c1", firstName: "Cesar", stage: 1 as const, birthDate: "1974-10-10",
+      weeklyInstallmentAmount: 280, totalOverdueAmount: 280, currentOverdueInstallments: 1,
+      brokenPromisesCount: 0, trustVoteUsed: false, mode: "screen_transfer" as const
+    };
+    const engine = new FlowEngine(ctx);
+    engine.onCallStart();
+    engine.onIntent({ name: "TITULAR_SI" });
+    engine.onIntent({ name: "FECHA_NACIMIENTO", slots: { fecha: "10/10/1974" } });
+    const res = engine.onIntent({ name: "ACEPTA" }); // identidad validada
+    const tools = res.actions.filter((a: any) => a.type === "tool").map((a: any) => a.name);
+    expect(tools).toContain("transferir_humano");
+    expect(res.actions.some((a: any) => a.type === "play" && a.key.includes("situacion"))).toBe(false);
+    expect(res.state).toBe("FIN");
+  });
+
+  it("en modo collections (default) NO transfiere: pasa a situacion", async () => {
+    const { FlowEngine } = await import("../../src/modules/voice/flow-engine.js");
+    const ctx = {
+      customerId: "c1", firstName: "Cesar", stage: 1 as const, birthDate: "1974-10-10",
+      weeklyInstallmentAmount: 280, totalOverdueAmount: 280, currentOverdueInstallments: 1,
+      brokenPromisesCount: 0, trustVoteUsed: false
+    };
+    const engine = new FlowEngine(ctx);
+    engine.onCallStart();
+    engine.onIntent({ name: "TITULAR_SI" });
+    engine.onIntent({ name: "FECHA_NACIMIENTO", slots: { fecha: "10/10/1974" } });
+    const res = engine.onIntent({ name: "ACEPTA" });
+    expect(res.actions.some((a: any) => a.type === "play" && a.key.includes("situacion"))).toBe(true);
+    expect(res.state).toBe("SITUACION");
+  });
+});

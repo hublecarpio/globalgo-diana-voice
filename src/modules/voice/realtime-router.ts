@@ -203,8 +203,15 @@ export function toolOutputFailed(output: string): boolean {
 }
 
 /** Mapea la sesion cargada por loadRealtimeSession al contrato FlowCustomerContext. */
+function flowModeOf(session: any): "collections" | "screen_transfer" {
+  const meta = session?.metadata;
+  const value = meta && typeof meta === "object" && !Array.isArray(meta) ? (meta as any).flowMode : undefined;
+  return value === "screen_transfer" ? "screen_transfer" : "collections";
+}
+
 export function buildFlowCustomerContext(session: any): FlowCustomerContext {
   const customer = session?.customer;
+  const mode = flowModeOf(session);
   if (!customer) {
     return {
       customerId: null,
@@ -215,7 +222,8 @@ export function buildFlowCustomerContext(session: any): FlowCustomerContext {
       totalOverdueAmount: 0,
       currentOverdueInstallments: 0,
       brokenPromisesCount: 0,
-      trustVoteUsed: false
+      trustVoteUsed: false,
+      mode
     };
   }
   const rawBirth = customer.birthDate;
@@ -233,7 +241,8 @@ export function buildFlowCustomerContext(session: any): FlowCustomerContext {
     totalOverdueAmount: Number(customer.totalOverdueAmount) || 0,
     currentOverdueInstallments: Number(customer.currentOverdueInstallments) || 0,
     brokenPromisesCount: Number(customer.brokenPromisesCount) || 0,
-    trustVoteUsed: Boolean(customer.trustVoteUsed)
+    trustVoteUsed: Boolean(customer.trustVoteUsed),
+    mode
   };
 }
 

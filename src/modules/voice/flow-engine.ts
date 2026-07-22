@@ -77,7 +77,8 @@ const TEXTS = {
   hostilCierre: "Entiendo, no te quito más tiempo. Que tengas buen día.",
   humanoDerivo: "Claro, sin problema. Voy a coordinar para que un asesor del equipo te llame.",
   cierreSinAcuerdo: "Te entiendo, pero necesito que dejemos algo concreto hoy para que esto no siga creciendo. ¿Qué día y qué monto puedes pagar?",
-  agendaJefe: "Perfecto. Dime, ¿qué día y a qué hora te acomoda? ¿Y prefieres que sea en tu casa, en nuestras oficinas o por teléfono?"
+  agendaJefe: "Perfecto. Dime, ¿qué día y a qué hora te acomoda? ¿Y prefieres que sea en tu casa, en nuestras oficinas o por teléfono?",
+  transferAsesor: "Perfecto, gracias. Dame un momentito que te comunico con un asesor del equipo. No cuelgues, ya te conecto."
 } as const;
 
 type PendingPromise = { fecha?: string; monto?: number };
@@ -245,6 +246,13 @@ export class FlowEngine implements FlowEngineApi {
         // El integrador ejecuta la tool y reinyecta ACEPTA (valida) / RECHAZA (no valida).
         return this.stay([tool("validate_identity", { birth_date: String(intent.slots?.fecha ?? "") })]);
       case "ACEPTA":
+        // Warm transfer: identidad validada -> te comunico con un asesor de una.
+        if (this.ctx.mode === "screen_transfer") {
+          return this.go(
+            [speak(TEXTS.transferAsesor), tool("transferir_humano", { motivo: "Warm transfer tras validar identidad" })],
+            "FIN"
+          );
+        }
         return this.go([play(this.k("situacion"))], "SITUACION");
       case "RECHAZA":
         return this.go([play("g.datos_cruzados"), HANGUP], "FIN");

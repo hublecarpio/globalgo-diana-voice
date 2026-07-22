@@ -175,6 +175,7 @@ export async function originateCustomerAsteriskCall(input: {
   rootSessionId?: string;
   requestedBy?: string;
   speechMode?: "DOCUMENT_STRICT" | "NAME_ONLY_DEMO";
+  flowMode?: "collections" | "screen_transfer";
 }) {
   const customer = await prisma.customer.findUnique({ where: { id: input.customerId } });
   if (!customer) throw new Error("Customer not found");
@@ -191,6 +192,7 @@ export async function originateCustomerAsteriskCall(input: {
       source: "asterisk-ami",
       requestedBy: input.requestedBy ?? "api",
       speechMode: input.speechMode ?? "DOCUMENT_STRICT",
+      flowMode: input.flowMode ?? "collections",
       retryPlan: {
         attemptNumber,
         maxAttempts,

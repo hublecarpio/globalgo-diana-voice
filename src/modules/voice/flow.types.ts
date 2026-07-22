@@ -55,6 +55,12 @@ export type FlowCustomerContext = {
   currentOverdueInstallments: number;
   brokenPromisesCount: number;
   trustVoteUsed: boolean;
+  /**
+   * "collections" (default): guion completo de cobranza.
+   * "screen_transfer": saludar → validar identidad por fecha → transferir al
+   * operador humano de inmediato (warm transfer, sin guion de cobranza).
+   */
+  mode?: "collections" | "screen_transfer";
 };
 
 export type FlowResult = { actions: FlowAction[]; state: FlowStage };

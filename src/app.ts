@@ -1432,6 +1432,23 @@ export async function buildApp() {
     const { bridgeSingle } = await import("./modules/callcenter/callcenter.service.js");
     return bridgeSingle(body);
   });
+
+  // Warm transfer: DIANA saluda, valida identidad por fecha de nacimiento y
+  // recien ahi transfiere al operador (a diferencia de test-bridge, que puentea
+  // apenas contesta sin que DIANA hable).
+  app.post("/callcenter/warm-transfer", async (request) => {
+    const body = z.object({
+      customerId: z.string().trim().uuid(),
+      requestedBy: z.string().trim().optional()
+    }).parse(request.body);
+    const { originateCustomerAsteriskCall } = await import("./modules/voice/voice-orchestrator.service.js");
+    const { session, originate } = await originateCustomerAsteriskCall({
+      customerId: body.customerId,
+      requestedBy: body.requestedBy ?? "warm-transfer",
+      flowMode: "screen_transfer"
+    });
+    return { sessionId: session.id, originate };
+  });
   // --- fin grupo /callcenter ---
 
   // --- WebSocket de escucha de supervision en vivo (QA, brief §12.3) ---
