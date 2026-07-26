@@ -16,6 +16,8 @@ type OriginateInput = {
   customerId?: string;
   callId?: string;
   timeoutMs?: number;
+  /** Caller ID a mostrar (del pool de DIDs). Si falta, usa ASTERISK_CALLER_ID. */
+  callerId?: string;
 };
 
 export function normalizeOutboundPhoneNumber(phoneNumber: string) {
@@ -170,7 +172,8 @@ export async function originateAsteriskCall(input: OriginateInput) {
   const actionId = `originate-${randomUUID()}`;
   const dialNumber = normalizeOutboundPhoneNumber(input.phoneNumber);
   const originateChannel = buildOriginateChannel(dialNumber);
-  const callerId = `"${env.ASTERISK_CALLER_ID}" <${env.ASTERISK_CALLER_ID}>`;
+  const callerIdNumber = (input.callerId ?? env.ASTERISK_CALLER_ID).replace(/[^\d+]/g, "") || env.ASTERISK_CALLER_ID;
+  const callerId = `"${callerIdNumber}" <${callerIdNumber}>`;
   // Doble guion bajo = variable HEREDABLE: el canal real del cliente (el PJSIP
   // que marca [diana-local]) tambien porta DIANA_SESSION_ID, para poder
   // redirigir ESE canal (no la pata Local) al transferir al operador.

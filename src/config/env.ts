@@ -109,6 +109,10 @@ const envSchema = z.object({
   ASTERISK_ACCOUNT: z.string().default("51904341408"),
   ASTERISK_URI: z.string().default("ia.conecta-bit.com"),
   ASTERISK_CALLER_ID: z.string().default("51904341408"),
+  // Pool de DIDs de salida separados por coma para rotar el caller ID por
+  // llamada (evita bloqueos por sobreuso de un solo numero). Vacio = un solo numero.
+  ASTERISK_CALLER_ID_POOL: z.string().optional(),
+  ASTERISK_CALLER_ID_STRATEGY: z.enum(["round_robin", "random", "sticky_customer"]).default("round_robin"),
   ASTERISK_TRUNK_ENDPOINT: z.string().default("globalgo-trunk"),
   ASTERISK_PASSWORD_SECRET: z.string().default("ASTERISK_SIP_PASSWORD"),
   ASTERISK_SIP_PASSWORD: z.string().optional(),

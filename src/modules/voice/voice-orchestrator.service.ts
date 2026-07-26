@@ -9,6 +9,7 @@ import { smsAdapter } from "../sms/sms.adapter.js";
 import { whatsappAdapter } from "../whatsapp/whatsapp.adapter.js";
 import { WhatsappTemplate } from "../../shared/domain/enums.js";
 import { normalizeOutboundPhoneNumber, originateAsteriskCall } from "../asterisk/ami.client.js";
+import { pickCallerId } from "../asterisk/caller-id.js";
 import * as callcenterAudit from "../callcenter/callcenter.audit.js";
 import { prepareRealtimeSession, takePreparedRealtimeSession } from "./realtime-session.js";
 import { getVoiceProvider } from "./voice-provider.js";
@@ -220,7 +221,10 @@ export async function originateCustomerAsteriskCall(input: {
       customerId: customer.id,
       callId: session.callId ?? undefined,
       sessionId: session.id,
-      timeoutMs: input.timeoutMs
+      timeoutMs: input.timeoutMs,
+      // Rotacion de DIDs: usa los caller IDs de la cuenta telefonica (si tiene
+      // varios) o el pool del entorno; sticky/round-robin segun estrategia.
+      callerId: pickCallerId({ customerId: customer.id, pool: session.telephonyAccount?.callerIds })
     });
   } catch (error: any) {
     takePreparedRealtimeSession(session.id)?.disposePrepared("originate_failed");
