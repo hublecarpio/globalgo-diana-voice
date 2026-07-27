@@ -17,7 +17,7 @@ import { getRedis } from "../../config/redis.js";
  * en memoria de proceso, conservando EXACTAMENTE la misma semantica.
  */
 
-export type BulkMode = "diana" | "transfer_first_answer";
+export type BulkMode = "diana" | "transfer_first_answer" | "queue";
 
 type BulkGroup = {
   id: string;
@@ -96,16 +96,21 @@ export async function registerBulkSession(groupId: string, sessionId: string): P
   sessionToGroup.set(sessionId, groupId);
 }
 
-export type BulkAttachDecision = "transfer" | "hangup" | null;
+export type BulkAttachDecision = "transfer" | "hangup" | "queue" | null;
 
 /**
  * Llamar cuando un AudioSocket se adjunta a una sesion. Devuelve la decision
- * del grupo: "transfer" (gano la carrera, puentear al operador), "hangup" (el
- * grupo ya tiene ganador, cortar) o null (la sesion no es de un grupo bulk
- * transfer_first_answer).
+ * del grupo:
+ * - "queue"    (modo "queue", Fase A2): TODO contestado va a la cola con espera
+ *              y musica; NO hay ganador unico y NADIE se cuelga.
+ * - "transfer" (modo legacy "transfer_first_answer"): gano la carrera -> puentear
+ *              al operador.
+ * - "hangup"   (modo legacy): el grupo ya tiene ganador -> cortar.
+ * - null       la sesion no pertenece a un grupo bulk con puente/cola.
  *
- * Atomicidad del ganador: HSETNX sobre el campo `winner` del hash del grupo. El
- * unico attach que consigue fijarlo (retorno 1) gana; el resto ve 0 y cuelga.
+ * Atomicidad del ganador (solo legacy): HSETNX sobre el campo `winner` del hash
+ * del grupo. El unico attach que consigue fijarlo (retorno 1) gana; el resto ve 0
+ * y cuelga. En modo "queue" no se toca el ganador (todos entran a la cola).
  */
 export async function notifyBulkSessionAttached(sessionId: string): Promise<BulkAttachDecision> {
   const redis = await getRedis();
@@ -114,6 +119,10 @@ export async function notifyBulkSessionAttached(sessionId: string): Promise<Bulk
       const groupId = await redis.get(sessionKey(sessionId));
       if (!groupId) return null;
       const mode = await redis.hget(groupKey(groupId), "mode");
+      if (mode === "queue") {
+        logger.info({ groupId, sessionId }, "Bulk dialer: contestado -> cola con espera (nadie se cuelga)");
+        return "queue";
+      }
       if (mode !== "transfer_first_answer") return null;
       // HSETNX: 1 => este sessionId gano la carrera; 0 => ya habia ganador.
       const won = await redis.hsetnx(groupKey(groupId), "winner", sessionId);
@@ -130,7 +139,12 @@ export async function notifyBulkSessionAttached(sessionId: string): Promise<Bulk
   const groupId = sessionToGroup.get(sessionId);
   if (!groupId) return null;
   const group = groups.get(groupId);
-  if (!group || group.mode !== "transfer_first_answer") return null;
+  if (!group) return null;
+  if (group.mode === "queue") {
+    logger.info({ groupId, sessionId }, "Bulk dialer: contestado -> cola con espera (nadie se cuelga)");
+    return "queue";
+  }
+  if (group.mode !== "transfer_first_answer") return null;
   if (group.done) return "hangup";
   group.done = true;
   group.winnerSessionId = sessionId;
@@ -184,8 +198,10 @@ export async function startBulkDial(input: {
   requestedBy?: string;
 }): Promise<BulkDialResult> {
   const mode: BulkMode = input.mode ?? "transfer_first_answer";
-  if (mode === "transfer_first_answer" && !env.TRANSFER_NUMBER?.trim()) {
-    throw new Error("TRANSFER_NUMBER no configurado: no hay linea de operador para el puente");
+  // Tanto el puente legacy como la cola (el operador entra como miembro por el
+  // trunk usando TRANSFER_NUMBER) necesitan la linea del operador configurada.
+  if ((mode === "transfer_first_answer" || mode === "queue") && !env.TRANSFER_NUMBER?.trim()) {
+    throw new Error("TRANSFER_NUMBER no configurado: no hay linea de operador para el puente/cola");
   }
   const { originateCustomerAsteriskCall } = await import("./voice-orchestrator.service.js");
   const group = await createBulkGroup(mode);

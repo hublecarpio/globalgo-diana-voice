@@ -3,7 +3,7 @@ import { prisma } from "../../config/database.js";
 import { env } from "../../config/env.js";
 import { logger } from "../../config/logger.js";
 import { HttpError } from "../../shared/errors/http-error.js";
-import { bulkGroupStatus, startBulkDial } from "../voice/bulk-dialer.js";
+import { bulkGroupStatus, startBulkDial, type BulkMode } from "../voice/bulk-dialer.js";
 import { normalizeOutboundPhoneNumber } from "../asterisk/ami.client.js";
 import * as audit from "./callcenter.audit.js";
 
@@ -36,6 +36,7 @@ export function phoneVariants(phone: string): string[] {
 export type CampaignItemStatus =
   | "QUEUED"
   | "RINGING"
+  | "EN_ESPERA"
   | "ANSWERED_TRANSFERRED"
   | "CANCELLED"
   | "NO_ANSWER"
@@ -86,17 +87,22 @@ export async function createCampaign(input: {
   phones: string[];
   operatorNumber?: string;
   name?: string;
+  /** Modo de marcado. Por defecto "queue" (espera con musica); "transfer_first_answer" es legacy. */
+  mode?: BulkMode;
 }): Promise<{ id: string }> {
   pruneCampaigns();
   const id = `cc-${randomUUID()}`;
   const items: CampaignItem[] = [];
   const eligibleCustomerIds: string[] = [];
+  // Por defecto la campana pone a cada contestado EN ESPERA CON MUSICA (cola);
+  // nadie se cuelga. Se puede forzar el legacy pasando mode explicito.
+  const mode: BulkMode = input.mode ?? env.CALLCENTER_BULK_MODE;
 
   // CampaignRun de auditoria (best-effort: si la DB falla seguimos en memoria).
   await audit.createCampaignRun({
     id,
     name: input.name,
-    mode: "transfer_first_answer",
+    mode,
     operatorNumber: input.operatorNumber,
     requestedBy: "callcenter"
   });
@@ -136,7 +142,7 @@ export async function createCampaign(input: {
     try {
       const result = await startBulkDial({
         customerIds: eligibleCustomerIds,
-        mode: "transfer_first_answer",
+        mode,
         requestedBy: "callcenter"
       });
       campaign.groupId = result.groupId;
@@ -188,6 +194,13 @@ async function reconcile(campaign: CampaignState): Promise<CampaignItem[]> {
   const transitioned: CampaignItem[] = [];
   if (!campaign.groupId) return transitioned;
   const status = await bulkGroupStatus(campaign.groupId);
+  // Modo cola (Fase A2): no hay ganador unico y los contestados quedan EN ESPERA
+  // (pueden pasar largo rato en la cola). La reconciliacion en memoria no sabe
+  // quien contesto, asi que NO transiciona nada aqui: la fuente de verdad es la
+  // DB (markAnsweredBySession -> ANSWERED -> EN_ESPERA) y el listener AMI para
+  // los desenlaces reales (NO_ANSWER/BUSY). Evita marcar NO_ANSWER a un cliente
+  // que en realidad sigue esperando en la cola.
+  if (status?.mode === "queue") return transitioned;
   const now = Date.now();
   const ringDeadline = env.CALLCENTER_RING_TIMEOUT_MS + NO_ANSWER_SLACK_MS;
   for (const item of campaign.items) {
@@ -291,7 +304,7 @@ export async function bridgeSingle(input: { phone: string; operatorNumber?: stri
 
   const result = await startBulkDial({
     customerIds: [customer.id],
-    mode: "transfer_first_answer",
+    mode: env.CALLCENTER_BULK_MODE,
     requestedBy: "callcenter-test-bridge"
   });
   const originated = result.originated[0];

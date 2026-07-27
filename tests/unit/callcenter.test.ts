@@ -33,7 +33,7 @@ beforeEach(() => {
 });
 
 describe("callcenter createCampaign", () => {
-  it("resuelve phones, marca FAILED los no registrados y lanza el bulk con los elegibles", async () => {
+  it("resuelve phones, marca FAILED los no registrados y lanza el bulk (modo cola por defecto)", async () => {
     prismaMock.customer.findFirst
       .mockResolvedValueOnce({ id: "c1", doNotCall: false, askedIfRobot: false })
       .mockResolvedValueOnce(null)
@@ -47,12 +47,13 @@ describe("callcenter createCampaign", () => {
 
     const { id } = await createCampaign({ phones: ["111", "222", "333", "444"], operatorNumber: "51992544801", name: "QA" });
 
+    // Por defecto la campana usa el modo "queue" (espera con musica; nadie se cuelga).
     expect(bulkMock.startBulkDial).toHaveBeenCalledWith(expect.objectContaining({
       customerIds: ["c1", "c4"],
-      mode: "transfer_first_answer"
+      mode: "queue"
     }));
 
-    bulkMock.bulkGroupStatus.mockReturnValue({ done: false, winnerSessionId: null, sessions: ["s1", "s4"] });
+    bulkMock.bulkGroupStatus.mockReturnValue({ mode: "queue", done: false, winnerSessionId: null, sessions: ["s1", "s4"] });
     const campaign = (await getCampaign(id))!;
     const byPhone = Object.fromEntries(campaign.items.map((item) => [item.phone, item.status]));
 
@@ -65,7 +66,7 @@ describe("callcenter createCampaign", () => {
     expect(campaign.name).toBe("QA");
   });
 
-  it("aplica ganador unico: el primero que contesta transfiere y el resto se cancela", async () => {
+  it("modo legacy transfer_first_answer: el primero que contesta transfiere y el resto se cancela", async () => {
     prismaMock.customer.findFirst
       .mockResolvedValueOnce({ id: "c1", doNotCall: false, askedIfRobot: false })
       .mockResolvedValueOnce({ id: "c2", doNotCall: false, askedIfRobot: false });
@@ -75,9 +76,11 @@ describe("callcenter createCampaign", () => {
       failed: []
     });
 
-    const { id } = await createCampaign({ phones: ["111", "222"] });
+    // Forzamos el modo legacy explicito: con ganador unico se reconcilia en memoria.
+    const { id } = await createCampaign({ phones: ["111", "222"], mode: "transfer_first_answer" });
+    expect(bulkMock.startBulkDial).toHaveBeenCalledWith(expect.objectContaining({ mode: "transfer_first_answer" }));
 
-    bulkMock.bulkGroupStatus.mockReturnValue({ done: true, winnerSessionId: "s2", sessions: ["s1", "s2"] });
+    bulkMock.bulkGroupStatus.mockReturnValue({ mode: "transfer_first_answer", done: true, winnerSessionId: "s2", sessions: ["s1", "s2"] });
     const campaign = (await getCampaign(id))!;
     const byPhone = Object.fromEntries(campaign.items.map((item) => [item.phone, item.status]));
 

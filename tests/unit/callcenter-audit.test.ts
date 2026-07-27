@@ -62,7 +62,7 @@ describe("mapDialResultToDashboardStatus", () => {
   it("mapea los desenlaces internos al contrato del dashboard", () => {
     expect(mapDialResultToDashboardStatus({ dialResult: "QUEUED" })).toBe("QUEUED");
     expect(mapDialResultToDashboardStatus({ dialResult: "RINGING" })).toBe("RINGING");
-    expect(mapDialResultToDashboardStatus({ dialResult: "ANSWERED" })).toBe("RINGING");
+    expect(mapDialResultToDashboardStatus({ dialResult: "ANSWERED" })).toBe("EN_ESPERA");
     expect(mapDialResultToDashboardStatus({ dialResult: "ANSWERED", transferred: true })).toBe("ANSWERED_TRANSFERRED");
     expect(mapDialResultToDashboardStatus({ dialResult: "NO_ANSWER" })).toBe("NO_ANSWER");
     expect(mapDialResultToDashboardStatus({ dialResult: "CANCELLED" })).toBe("CANCELLED");

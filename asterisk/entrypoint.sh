@@ -42,6 +42,9 @@ envsubst '${ASTERISK_ACCOUNT} ${ASTERISK_SIP_PASSWORD} ${ASTERISK_URI} ${ASTERIS
 envsubst '${ASTERISK_AUDIOSOCKET_TARGET} ${ASTERISK_TRUNK_ENDPOINT} ${TRANSFER_NUMBER}' < /templates/extensions.conf.template > /etc/asterisk/extensions.conf
 envsubst '${ASTERISK_AMI_USERNAME} ${ASTERISK_AMI_PASSWORD}' < /templates/manager.conf.template > /etc/asterisk/manager.conf
 envsubst '${ASTERISK_RTP_START} ${ASTERISK_RTP_END}' < /templates/rtp.conf.template > /etc/asterisk/rtp.conf
+# Fase A2: cola con espera (app_queue). El miembro operador se marca por el trunk
+# via canal Local, por eso sustituimos TRANSFER_NUMBER y el endpoint del trunk.
+envsubst '${TRANSFER_NUMBER} ${ASTERISK_TRUNK_ENDPOINT}' < /templates/queues.conf.template > /etc/asterisk/queues.conf
 cp /templates/modules.conf.template /etc/asterisk/modules.conf
 
 exec asterisk -f -vvv

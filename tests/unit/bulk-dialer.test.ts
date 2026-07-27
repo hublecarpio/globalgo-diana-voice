@@ -31,3 +31,23 @@ describe("bulk dialer: primero que contesta gana el puente", () => {
     expect(await notifyBulkSessionAttached("d1")).toBe(null);
   });
 });
+
+describe("bulk dialer: modo cola con espera (Fase A2)", () => {
+  it("TODO contestado va a la cola; nadie se cuelga y no hay ganador unico", async () => {
+    const group = await createBulkGroup("queue");
+    await registerBulkSession(group.id, "q1");
+    await registerBulkSession(group.id, "q2");
+    await registerBulkSession(group.id, "q3");
+
+    const decisions = await Promise.all(
+      ["q1", "q2", "q3"].map((s) => notifyBulkSessionAttached(s))
+    );
+    expect(decisions).toEqual(["queue", "queue", "queue"]);
+    expect(decisions.some((d) => d === "hangup")).toBe(false);
+
+    const status = await bulkGroupStatus(group.id);
+    expect(status?.mode).toBe("queue");
+    expect(status?.done).toBe(false);
+    expect(status?.winnerSessionId).toBeFalsy();
+  });
+});

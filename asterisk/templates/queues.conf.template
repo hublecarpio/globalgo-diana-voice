@@ -1,0 +1,21 @@
+[general]
+; Persistencia de miembros no necesaria: el miembro se define estatico aqui.
+persistentmembers=no
+autofill=yes
+shared_lastcall=no
+
+; Cola de cobranza DIANA (Fase A2). Los clientes que contestan una campana bulk
+; entran aqui via [diana-queue] y quedan EN ESPERA CON MUSICA (musicclass=default)
+; hasta que el operador humano quede libre. El operador es externo: entra como
+; MIEMBRO de la cola por un canal Local que lo marca por el trunk
+; ([diana-agent-dial] -> PJSIP/${TRANSFER_NUMBER}@${ASTERISK_TRUNK_ENDPOINT}).
+[diana-cobranza]
+strategy=leastrecent
+musicclass=default
+timeout=25
+retry=2
+wrapuptime=5
+ringinuse=no
+joinempty=no
+leavewhenempty=strict
+member => Local/${TRANSFER_NUMBER}@diana-agent-dial/n

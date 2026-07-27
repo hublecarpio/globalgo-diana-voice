@@ -28,6 +28,7 @@ export type DialResult =
 export type DashboardStatus =
   | "QUEUED"
   | "RINGING"
+  | "EN_ESPERA"
   | "ANSWERED_TRANSFERRED"
   | "CANCELLED"
   | "NO_ANSWER"
@@ -38,9 +39,11 @@ const TERMINAL_RESULTS: DialResult[] = ["NO_ANSWER", "BUSY", "FAILED", "CANCELLE
 
 /**
  * Mapea el desenlace persistido (dial_result + flag transferred) al estado que
- * consume el dashboard. Un intento ANSWERED aun sin transferir se muestra como
- * RINGING; con transferred=true pasa a ANSWERED_TRANSFERRED. BUSY y variantes de
- * fallo de red se colapsan en FAILED (el dashboard no distingue esos matices).
+ * consume el dashboard. Un intento ANSWERED aun sin transferir significa que el
+ * cliente contesto y quedo EN ESPERA CON MUSICA en la cola (Fase A2): se muestra
+ * como EN_ESPERA. Con transferred=true pasa a ANSWERED_TRANSFERRED (el operador
+ * lo tomo). BUSY y variantes de fallo de red se colapsan en FAILED (el dashboard
+ * no distingue esos matices).
  */
 export function mapDialResultToDashboardStatus(input: {
   dialResult: string;
@@ -51,8 +54,9 @@ export function mapDialResultToDashboardStatus(input: {
     case "QUEUED":
       return "QUEUED";
     case "RINGING":
-    case "ANSWERED":
       return "RINGING";
+    case "ANSWERED":
+      return "EN_ESPERA";
     case "NO_ANSWER":
       return "NO_ANSWER";
     case "CANCELLED":

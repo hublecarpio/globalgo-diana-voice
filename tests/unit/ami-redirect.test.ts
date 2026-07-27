@@ -35,9 +35,10 @@ describe("redirectSessionToTarget (puente parametrizado)", () => {
     expect(result.message).toMatch(/no implementado aun/i);
   });
 
-  it("kind queue queda preparado pero aun no implementado (sin dialplan)", async () => {
-    const result = await redirectSessionToTarget("sess-1", { kind: "queue", queue: "cobranza" });
-    expect(result.ok).toBe(false);
-    expect(result.message).toMatch(/no implementado aun/i);
+  it("kind queue arma el encolado (Fase A2): en mock reporta ok y canal de cola", async () => {
+    const result = await redirectSessionToTarget("sess-1", { kind: "queue", queue: "diana-cobranza" });
+    expect(result.ok).toBe(true);
+    expect(result.channel).toBe("Mock/queue");
+    expect(result.message).toMatch(/diana-cobranza/);
   });
 });

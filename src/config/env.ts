@@ -91,6 +91,12 @@ const envSchema = z.object({
   TRANSFER_NUMBER: z.string().optional(),
   CALLCENTER_MAX_CONCURRENT: z.coerce.number().int().min(1).max(20).default(3),
   CALLCENTER_RING_TIMEOUT_MS: z.coerce.number().default(35_000),
+  // Fase A2: modo de marcado bulk por defecto. "queue" pone a cada contestado en
+  // ESPERA CON MUSICA (app_queue) hasta que el operador quede libre; nadie se
+  // cuelga. "transfer_first_answer" es el legacy (primer contestado gana el puente).
+  CALLCENTER_BULK_MODE: z.enum(["queue", "transfer_first_answer"]).default("queue"),
+  // Nombre de la cola de Asterisk (app_queue) a la que se redirige al contestar.
+  CALLCENTER_QUEUE_NAME: z.string().default("diana-cobranza"),
   STT_PROVIDER: z.enum(["auto", "openai", "deepgram"]).default("openai"),
   DEEPGRAM_API_KEY: z.string().optional(),
   DEEPGRAM_STT_MODEL: z.string().default("nova-3"),

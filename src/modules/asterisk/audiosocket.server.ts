@@ -13,7 +13,7 @@ import { smoothPcm16 } from "../voice/audio-processing.js";
 import { RealtimeCallSession, takePreparedRealtimeSession } from "../voice/realtime-session.js";
 import { notifyBulkSessionAttached } from "../voice/bulk-dialer.js";
 import { closeSession as closeListenSession, tapInbound } from "../voice/live-listen.js";
-import { redirectSessionToOperator } from "./ami.client.js";
+import { redirectSessionToOperator, redirectSessionToTarget } from "./ami.client.js";
 import * as callcenterAudit from "../callcenter/callcenter.audit.js";
 
 type AudioSocketState = {
@@ -277,7 +277,24 @@ function processFramedBuffer(socket: net.Socket, chunk: Buffer, state: Connectio
             // Auditoria: el cliente contesto (attach = ANSWERED).
             callcenterAudit.markAnsweredBySession(state.sessionId).catch(() => undefined);
           }
-          if (bulkDecision === "transfer") {
+          if (bulkDecision === "queue") {
+            // Fase A2: el cliente contesto y va a la COLA con espera y musica.
+            // Nadie se cuelga aunque contesten varios; el operador los toma de a
+            // uno. El Redirect saca el canal de AudioSocket -> igual que el
+            // transfer: no enviar frame de terminacion ni colgar; solo cerrar
+            // nuestro lado y descartar la sesion realtime preconectada.
+            const result = await redirectSessionToTarget(state.sessionId, { kind: "queue", queue: env.CALLCENTER_QUEUE_NAME }).catch((error: any) => ({
+              ok: false as const, message: error?.message ?? "redirect fallo"
+            }));
+            logger.info({ sessionId: state.sessionId, result }, "Bulk dialer: cliente enviado a la cola con espera");
+            if (result.ok) {
+              takePreparedRealtimeSession(state.sessionId)?.disposePrepared("bulk_queued");
+              state.finished = true;
+              finishVoiceSession(state.sessionId, "COMPLETED").catch((error) => logger.error({ error }, "Bulk queue finish failed"));
+              return;
+            }
+            // Sin cola posible: continuar con el flujo normal de DIANA como fallback.
+          } else if (bulkDecision === "transfer") {
             const result = await redirectSessionToOperator(state.sessionId).catch((error: any) => ({
               ok: false as const, message: error?.message ?? "redirect fallo"
             }));

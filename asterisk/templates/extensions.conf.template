@@ -34,3 +34,23 @@ exten => s,1,NoOp(DIANA transfer to human operator ${TRANSFER_NUMBER})
  same => n,Dial(PJSIP/${TRANSFER_NUMBER}@${ASTERISK_TRUNK_ENDPOINT},60,rg)
  same => n,NoOp(Operador no disponible: ${DIALSTATUS})
  same => n,Hangup()
+
+; Fase A2 (cola con espera). El operador externo entra a la cola diana-cobranza
+; como MIEMBRO por un canal Local: la cola marca Local/${TRANSFER_NUMBER}@diana-agent-dial
+; y este contexto lo saca por el trunk. ${EXTEN} = TRANSFER_NUMBER (lo pasa la cola).
+[diana-agent-dial]
+exten => _X.,1,NoOp(Ring operador ${EXTEN})
+ same => n,Dial(PJSIP/${EXTEN}@${ASTERISK_TRUNK_ENDPOINT},30)
+ same => n,Hangup()
+
+; La API redirige aqui (AMI Redirect) el canal del cliente que contesto una
+; campana bulk en modo "queue": queda EN ESPERA CON MUSICA hasta que el operador
+; (miembro de la cola) quede libre y lo tome. Si la cola no puede atender
+; (joinempty/leavewhenempty), cae al puente directo [diana-transfer] como fallback.
+[diana-queue]
+exten => s,1,NoOp(Cliente en espera -> cola diana-cobranza)
+ same => n,Answer()
+ ; t = permite al miembro (operador) transferir; ultimo arg = timeout total 180s.
+ same => n,Queue(diana-cobranza,t,,,180)
+ same => n,NoOp(Salida de cola: ${QUEUESTATUS})
+ same => n,Goto(diana-transfer,s,1)

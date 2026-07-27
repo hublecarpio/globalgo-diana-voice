@@ -296,11 +296,11 @@ export async function findChannelForSession(sessionId: string): Promise<string |
 export type TransferResult = { ok: boolean; channel?: string; message: string };
 
 /**
- * Destino del puente (Fase A0). Hoy solo "external" esta cableado en el dialplan
- * ([diana-transfer] marca TRANSFER_NUMBER por el trunk). "agent" y "queue" quedan
- * PREPARADOS: el codigo arma el Setvar+Redirect correctos, pero los contextos
- * [diana-agent-connect] / [diana-queue] aun no existen (llegan en A1/A2), por lo
- * que hoy devuelven "no implementado" sin tocar el canal en vivo.
+ * Destino del puente. "external" ([diana-transfer], marca TRANSFER_NUMBER por el
+ * trunk) y "queue" ([diana-queue], cola con espera y musica, Fase A2) estan
+ * cableados en el dialplan. "agent" queda PREPARADO: el codigo arma el
+ * Setvar+Redirect correctos, pero el contexto [diana-agent-connect] aun no existe
+ * (llega en A1), por lo que hoy devuelve "no implementado" sin tocar el canal.
  */
 export type RedirectTarget =
   | { kind: "external"; number?: string }
@@ -361,8 +361,15 @@ export async function redirectSessionToTarget(sessionId: string, target: Redirec
       return { ok: false, message: `Puente a agente (${target.endpoint}) no implementado aun: falta dialplan [diana-agent-connect]` };
     }
     case "queue": {
-      // Preparado para A2: [diana-queue] entrara a la cola con MOH (app_queue).
-      return { ok: false, message: `Puente a cola (${target.queue}) no implementado aun: falta dialplan [diana-queue]` };
+      // Fase A2: redirige el canal REAL del cliente al contexto [diana-queue], que
+      // hace Answer + Queue(diana-cobranza) -> el cliente queda EN ESPERA CON
+      // MUSICA hasta que el operador (miembro de la cola) quede libre. El nombre
+      // de la cola (target.queue) vive en el dialplan; aqui solo enrutamos al
+      // contexto. Nadie se cuelga: el canal se va a la cola.
+      if (env.ASTERISK_AMI_MODE === "mock") {
+        return { ok: true, channel: "Mock/queue", message: `Encolado simulado (AMI mock) en ${target.queue}` };
+      }
+      return redirectChannel(sessionId, { context: "diana-queue", exten: "s", priority: 1 });
     }
     default: {
       const _exhaustive: never = target;

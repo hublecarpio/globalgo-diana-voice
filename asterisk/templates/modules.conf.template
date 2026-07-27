@@ -1,6 +1,12 @@
 [modules]
 autoload=yes
 
+; Fase A2 (cola con espera): asegurar explicitamente los modulos de cola y musica
+; en espera. Con autoload=yes ya se cargan; estas lineas documentan la dependencia
+; y garantizan que no queden en noload. NUNCA poner noload sobre estos.
+load => res_musiconhold.so
+load => app_queue.so
+
 ; The stock sample configs reference optional custom CDR/CEL modules that are
 ; not needed for DIANA and emit startup errors when their sample files are empty.
 noload => cdr_custom.so
