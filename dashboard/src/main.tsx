@@ -4,7 +4,6 @@ import {
   Activity,
   AlertTriangle,
   Bell,
-  Bot,
   CheckCircle2,
   ChevronDown,
   Clock,
@@ -31,6 +30,7 @@ import {
   X
 } from "lucide-react";
 import "./styles.css";
+import logo from "./globalgo-logo.png";
 import { staticDemoEnabled, staticGet, staticPatch, staticPost } from "./demoStore";
 import CallCenterView from "./CallCenterView";
 
@@ -240,9 +240,9 @@ async function patchJson<T>(path: string, payload: unknown, fallback: T): Promis
   }
 }
 
-function StatCard({ label, value, delta, trend, icon: Icon, bars = [], danger }: { label: string; value: string | number; delta: string; trend: "up" | "down"; icon: typeof Activity; bars?: number[]; danger?: boolean }) {
+function StatCard({ label, value, delta, trend, icon: Icon, bars = [], danger, theme }: { label: string; value: string | number; delta: string; trend: "up" | "down"; icon: typeof Activity; bars?: number[]; danger?: boolean; theme?: string }) {
   return (
-    <section className="statCard">
+    <section className={`statCard${theme ? ` t-${theme}` : ""}`}>
       <div className="statCopy">
         <span className="statIcon"><Icon size={17} /></span>
         <p>{label}</p>
@@ -337,10 +337,10 @@ function DashboardView({ summary, customers, calls, campaigns, promises, dialerQ
   return (
     <>
       <section className="statsGrid">
-        <StatCard label="Clientes registrados" value={customers.length} delta={`${customers.filter((customer) => !customer.doNotCall && !customer.askedIfRobot).length} habilitados`} trend="up" icon={Users} />
-        <StatCard label="Campañas activas" value={activeCampaigns.length} delta={`${campaigns.length} grupos creados`} trend="up" icon={Megaphone} />
-        <StatCard label="Cola pendiente" value={queuePending} delta={`${summary.operations?.totalCalls ?? 0} llamadas registradas`} trend="up" icon={Phone} />
-        <StatCard label="Promesas pendientes" value={pendingPromises.length} delta={money(pendingPromises.reduce((sum, item) => sum + Number(item.amount ?? 0), 0))} trend="up" icon={Wallet} />
+        <StatCard label="Clientes registrados" value={customers.length} delta={`${customers.filter((customer) => !customer.doNotCall && !customer.askedIfRobot).length} habilitados`} trend="up" icon={Users} theme="slate" />
+        <StatCard label="Campañas activas" value={activeCampaigns.length} delta={`${campaigns.length} grupos creados`} trend="up" icon={Megaphone} theme="ambar" />
+        <StatCard label="Cola pendiente" value={queuePending} delta={`${summary.operations?.totalCalls ?? 0} llamadas registradas`} trend="up" icon={Phone} theme="cian" />
+        <StatCard label="Promesas pendientes" value={pendingPromises.length} delta={money(pendingPromises.reduce((sum, item) => sum + Number(item.amount ?? 0), 0))} trend="up" icon={Wallet} theme="verde" />
       </section>
       <section className="wideGrid">
         <section className="panel tablePanel">
@@ -907,7 +907,7 @@ function CampaignsView({ campaigns, customers, selectedCustomerIds, setSelectedC
       <div className="panelHeader"><div><h2>Campañas creadas</h2><p className="muted">{campaigns.length} grupos configurados</p></div><button className="ghostButton" type="button" onClick={openOperation}><Phone size={15} /> Abrir cola</button></div>
       <DataTable rows={campaigns} onRowClick={select} columns={[
         { key: "name", label: "Campaña", render: (row) => <><strong>{row.name}</strong><span>{row.description}</span></> },
-        { key: "status", label: "Estado", render: (row) => <span className={`pill ${row.status === "ACTIVA" ? "stage1" : row.status === "PAUSADA" ? "stage2" : "stage3"}`}>{row.status}</span> },
+        { key: "status", label: "Estado", render: (row) => <span className={`pill ${row.status === "ACTIVA" ? "ok" : row.status === "PAUSADA" ? "stage2" : "ccNeutral"}`}>{row.status}</span> },
         { key: "allowedStartTime", label: "Horario", render: (row) => `${row.allowedStartTime} - ${row.allowedEndTime}` },
         { key: "_count", label: "Clientes", render: (row) => row._count?.customers ?? 0 },
         { key: "concurrencyLimit", label: "Simultaneas" },
@@ -1012,7 +1012,7 @@ function PromisesView({ promises, select, refresh }: { promises: Row[]; select: 
         { key: "customer", label: "Cliente", render: (row) => <><strong>{row.customer?.fullName ?? "Cliente"}</strong><span>{row.customer?.phonePrimary ?? "Sin telefono"}</span></> },
         { key: "agreement", label: "Acordado en llamada", render: (row) => <><strong>{money(row.amount)} para el {dateLabel(row.promisedDate)}</strong><span className="agreementSummary">{row.notes ?? row.call?.summary ?? "Promesa registrada durante la conversacion"}</span></> },
         { key: "createdAt", label: "Registrada", render: (row) => dateTimeLabel(row.createdAt) },
-        { key: "status", label: "Estado", render: (row) => <span className={`pill ${row.status === "CUMPLIDA" ? "stage1" : row.status === "INCUMPLIDA" ? "stage4" : "stage2"}`}>{row.status}</span> },
+        { key: "status", label: "Estado", render: (row) => <span className={`pill ${row.status === "CUMPLIDA" ? "ok" : row.status === "INCUMPLIDA" ? "stage4" : "stage2"}`}>{row.status}</span> },
         { key: "reminderDayBeforeSent", label: "Recordatorio", render: (row) => row.reminderDayBeforeSent || row.reminderSameDaySent ? <span className="reminderSent"><CheckCircle2 size={14} /> Enviado</span> : <span className="muted">Pendiente</span> },
         { key: "actions", label: "Acciones", render: (row) => row.status === "PENDIENTE" ? <div className="rowActions"><button onClick={(event) => { event.stopPropagation(); void patchPromise(row.id, "fulfilled"); }} type="button"><CheckCircle2 size={14} /> Cumplida</button><button onClick={(event) => { event.stopPropagation(); void patchPromise(row.id, "broken"); }} type="button"><X size={14} /> Incumplida</button></div> : <span className="muted">Cerrada</span> }
       ]} />
@@ -1080,7 +1080,7 @@ const scriptTramos: Array<{ id: string; label: string }> = [
 ];
 
 function scriptStatusPill(status: ScriptBlock["audioStatus"]) {
-  if (status === "RENDERED") return <span className="pill stage1">Audio listo</span>;
+  if (status === "RENDERED") return <span className="pill ok">Audio listo</span>;
   if (status === "FAILED") return <span className="pill stage4">Audio fallido</span>;
   return <span className="pill stage2">Audio pendiente</span>;
 }
@@ -1265,7 +1265,7 @@ function LoginView({ onLogin }: { onLogin: (session: Session) => void }) {
   return (
     <main className="loginShell">
       <section className="loginPanel">
-        <div className="brand loginBrand"><span><Bot size={22} /></span><div><strong>DIANA</strong><small>Global Go</small></div></div>
+        <div className="brand loginBrand"><span className="mk"><img src={logo} alt="Global Go" /></span><div><strong>DIANA</strong><small>Global Go</small></div></div>
         <h1>Dashboard de cobranza</h1>
         <p className="muted">Gestión operativa de clientes, llamadas, campañas y acuerdos.</p>
         <form onSubmit={submit} className="loginForm">
@@ -1439,7 +1439,7 @@ function App() {
   return (
     <main className="appShell">
       <aside className="sidebar">
-        <div className="brand"><span><Bot size={22} /></span><div><strong>DIANA</strong><small>Global Go</small></div></div>
+        <div className="brand"><span className="mk"><img src={logo} alt="Global Go" /></span><div><strong>DIANA</strong><small>Global Go</small></div></div>
         <nav>{navItems.map((item) => { const Icon = item.icon; return <button key={item.view} className={view === item.view ? "active" : ""} onClick={() => { setView(item.view); setSelected(null); }} type="button"><Icon size={18} /> {item.label}</button>; })}</nav>
         <div className="sideFooter"><Headphones size={18} /><div><strong>Supervisor</strong><small>cola humana activa</small></div></div>
       </aside>

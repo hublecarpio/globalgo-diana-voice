@@ -299,7 +299,7 @@ export default function CallCenterView() {
 
   return (
     <section className="pageGrid callCenterPage">
-      <section className="panel fullPanel">
+      <section className="panel fullPanel t-cian">
         <div className="panelHeader">
           <div><h2>Campaña bulk de marcado</h2><p className="muted">Marca a toda la lista en paralelo y puentea al primero que conteste.</p></div>
           <span className="ccOperatorBadge"><PhoneForwarded size={15} /> Operador: {operatorNumber || DEFAULT_OPERATOR}</span>
@@ -331,7 +331,7 @@ export default function CallCenterView() {
       </section>
 
       {campaignId && (
-        <section className="panel fullPanel">
+        <section className="panel fullPanel t-cian">
           <div className="panelHeader">
             <div>
               <h2>Estado en vivo {campaign?.name ? `| ${campaign.name}` : ""}</h2>
@@ -369,7 +369,7 @@ export default function CallCenterView() {
       )}
 
       <section className="ccGrid fullPanel">
-        <section className="panel">
+        <section className="panel t-cian">
           <div className="panelHeader"><div><h2>Prueba de puenteo</h2><p className="muted">Llama a un numero y puentealo directo al operador.</p></div></div>
           <form className="formGrid ccTestForm" onSubmit={runTestBridge}>
             <label>Numero a llamar
@@ -393,7 +393,7 @@ export default function CallCenterView() {
           )}
         </section>
 
-        <section className="panel">
+        <section className="panel t-cian">
           <div className="panelHeader"><div><h2>Escucha manual</h2><p className="muted">Conecta a cualquier sesion activa por su identificador.</p></div></div>
           <form
             className="formGrid ccTestForm"

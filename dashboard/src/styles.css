@@ -92,6 +92,19 @@ button {
   width: 42px;
 }
 
+.brand .mk {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+}
+
+.brand .mk img {
+  display: block;
+  height: 34px;
+  object-fit: contain;
+  width: 34px;
+}
+
 .brand strong,
 .userChip strong,
 .sideFooter strong {
@@ -319,6 +332,29 @@ h2 {
   min-height: 132px;
   padding: 24px;
 }
+
+/* Filete de color por significado (DS §1/§6): el color mapea al dominio,
+   no es decoracion. Aplica a cualquier .panel o .statCard con clase t-*. */
+.panel.t-cian,
+.statCard.t-cian { border-left-color: var(--cian); }
+.panel.t-verde,
+.statCard.t-verde { border-left-color: var(--verde); }
+.panel.t-ambar,
+.statCard.t-ambar { border-left-color: var(--ambar); }
+.panel.t-rojo,
+.statCard.t-rojo { border-left-color: var(--rojo); }
+.panel.t-violet,
+.statCard.t-violet { border-left-color: var(--violet); }
+.panel.t-slate,
+.statCard.t-slate { border-left-color: var(--slate); }
+
+/* El icono del stat hereda el color del tema del modulo */
+.statCard.t-cian .statIcon { background: var(--cian-bg); color: var(--cian); }
+.statCard.t-verde .statIcon { background: var(--verde-bg); color: var(--verde); }
+.statCard.t-ambar .statIcon { background: var(--ambar-bg); color: var(--ambar); }
+.statCard.t-rojo .statIcon { background: var(--rojo-bg); color: var(--rojo); }
+.statCard.t-violet .statIcon { background: var(--violet-bg); color: var(--violet); }
+.statCard.t-slate .statIcon { background: var(--line2); color: var(--slate); }
 
 .statCopy p {
   color: var(--muted);
@@ -559,6 +595,12 @@ td span {
 .stage4 {
   background: var(--rojo-bg);
   color: var(--rojo);
+}
+
+/* Pill semantico de exito (verde = cerrado / cumplido / listo) */
+.pill.ok {
+  background: var(--verde-bg);
+  color: var(--verde);
 }
 
 .timeline {
