@@ -41,6 +41,7 @@ model User {
   updatedAt      DateTime        @updatedAt @map("updated_at")
   campaigns      Campaign[]
   qualityReviews QualityReview[]
+  agent          Agent?
 
   @@map("users")
 }
@@ -488,15 +489,20 @@ model ScriptUsage {
 /// su desenlace completo, para el dashboard de control. El id del run es el mismo
 /// id "cc-<uuid>" que expone el servicio de callcenter (no es UUID de Postgres).
 model CampaignRun {
-  id             String        @id
-  name           String?
-  mode           String        @default("transfer_first_answer")
-  operatorNumber String?       @map("operator_number")
-  requestedBy    String?       @map("requested_by")
-  status         String        @default("RUNNING")
-  createdAt      DateTime      @default(now()) @map("created_at")
-  updatedAt      DateTime      @updatedAt @map("updated_at")
-  attempts       CallAttempt[]
+  id                String        @id
+  name              String?
+  mode              String        @default("transfer_first_answer")
+  operatorNumber    String?       @map("operator_number")
+  requestedBy       String?       @map("requested_by")
+  status            String        @default("RUNNING")
+  // Fase A0: parametros del discador (progressive|predictive|transfer_first_answer).
+  // Aditivo; el default preserva el comportamiento actual (puente al primer contestado).
+  dialMode          String        @default("transfer_first_answer") @map("dial_mode")
+  targetAbandonRate Decimal?      @map("target_abandon_rate") @db.Decimal(5, 4)
+  maxPacingRatio    Decimal?      @map("max_pacing_ratio") @db.Decimal(5, 2)
+  createdAt         DateTime      @default(now()) @map("created_at")
+  updatedAt         DateTime      @updatedAt @map("updated_at")
+  attempts          CallAttempt[]
 
   @@index([status])
   @@map("campaign_runs")
@@ -526,13 +532,24 @@ model CallAttempt {
   durationSeconds  Int?         @map("duration_seconds")
   reason           String?
   meta             Json?
+  // Fase A0: campos para cola de agentes (progressive/predictive). Aditivos y
+  // opcionales; el flujo transfer_first_answer actual no los usa.
+  assignedAgentId  String?      @map("assigned_agent_id") @db.Uuid
+  queuedAt         DateTime?    @map("queued_at")
+  queueWaitSeconds Int?         @map("queue_wait_seconds")
+  agentConnectedAt DateTime?    @map("agent_connected_at")
+  talkSeconds      Int?         @map("talk_seconds")
+  wrapUpSeconds    Int?         @map("wrap_up_seconds")
+  abandoned        Boolean      @default(false)
   createdAt        DateTime     @default(now()) @map("created_at")
   updatedAt        DateTime     @updatedAt @map("updated_at")
   campaignRun      CampaignRun? @relation(fields: [campaignRunId], references: [id])
+  assignedAgent    Agent?       @relation(fields: [assignedAgentId], references: [id])
 
   @@index([campaignRunId])
   @@index([sessionId])
   @@index([dialResult])
+  @@index([assignedAgentId])
   @@map("call_attempts")
 }
 
@@ -550,4 +567,86 @@ model QualityReview {
   reviewer             User     @relation(fields: [reviewerId], references: [id])
 
   @@map("quality_reviews")
+}
+
+/// Fase A0 (call center de agentes): un agente humano de cobranza con su
+/// endpoint SIP (softphone WebRTC en A1). Aditivo; hoy nadie escribe esta tabla,
+/// solo prepara la operacion de agentes (cola/progresivo/predictivo).
+model Agent {
+  id            String         @id @default(uuid()) @db.Uuid
+  userId        String         @unique @map("user_id") @db.Uuid
+  sipEndpoint   String         @unique @map("sip_endpoint")
+  sipPassword   String         @map("sip_password")
+  maxConcurrent Int            @default(1) @map("max_concurrent")
+  active        Boolean        @default(true)
+  createdAt     DateTime       @default(now()) @map("created_at")
+  updatedAt     DateTime       @updatedAt @map("updated_at")
+  user          User           @relation(fields: [userId], references: [id])
+  sessions      AgentSession[]
+  callAttempts  CallAttempt[]
+
+  @@index([active])
+  @@map("agents")
+}
+
+/// Fase A0: presencia/estado de un agente (READY|ON_CALL|WRAP_UP|PAUSED|LOGGED_OUT).
+/// nodeId identifica la replica que atiende la sesion cuando el estado vive en Redis.
+model AgentSession {
+  id          String    @id @default(uuid()) @db.Uuid
+  agentId     String    @map("agent_id") @db.Uuid
+  state       String    @default("READY")
+  pauseReason String?   @map("pause_reason")
+  loginAt     DateTime  @default(now()) @map("login_at")
+  logoutAt    DateTime? @map("logout_at")
+  nodeId      String?   @map("node_id")
+  agent       Agent     @relation(fields: [agentId], references: [id])
+
+  @@index([agentId])
+  @@index([state])
+  @@map("agent_sessions")
+}
+
+/// Fase B0 (analitica): agregados incrementales por franja horaria y dimensiones,
+/// mantenidos por analytics.rollup.worker. Elimina el cuello de botella del
+/// dashboard (que hoy escanea Call/PaymentPromise en cada request). Reconstruible
+/// via rebuildRollups(fromDate) — la clave unica hace el upsert idempotente por bucket.
+model MetricRollup {
+  id                   String   @id @default(uuid()) @db.Uuid
+  bucketStart          DateTime @map("bucket_start")
+  granularity          String   @default("HOUR")
+  campaignRunId        String?  @map("campaign_run_id")
+  delinquencyStage     Int?     @map("delinquency_stage")
+  detectedProfile      String?  @map("detected_profile")
+  agentId              String?  @map("agent_id") @db.Uuid
+  dialed               Int      @default(0)
+  answered             Int      @default(0)
+  effectiveContact     Int      @default(0) @map("effective_contact")
+  noAnswer             Int      @default(0) @map("no_answer")
+  failed               Int      @default(0)
+  hangupEarly          Int      @default(0) @map("hangup_early")
+  hangupMid            Int      @default(0) @map("hangup_mid")
+  hangupLate           Int      @default(0) @map("hangup_late")
+  promisesCount        Int      @default(0) @map("promises_count")
+  promisesFulfilled    Int      @default(0) @map("promises_fulfilled")
+  promisedAmount       Decimal  @default(0) @map("promised_amount") @db.Decimal(14, 2)
+  recoveredAmount      Decimal  @default(0) @map("recovered_amount") @db.Decimal(14, 2)
+  totalDurationSeconds Int      @default(0) @map("total_duration_seconds")
+  createdAt            DateTime @default(now()) @map("created_at")
+  updatedAt            DateTime @updatedAt @map("updated_at")
+
+  @@unique([bucketStart, granularity, campaignRunId, delinquencyStage, detectedProfile, agentId])
+  @@index([bucketStart])
+  @@map("metric_rollups")
+}
+
+/// Fase B0: cursor de avance por stream de origen (calls, promises) para el
+/// rollup incremental. lastProcessedAt = maximo updatedAt ya agregado.
+model RollupCursor {
+  id              String   @id @default(uuid()) @db.Uuid
+  streamName      String   @unique @map("stream_name")
+  lastProcessedAt DateTime @map("last_processed_at")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  @@map("rollup_cursors")
 }

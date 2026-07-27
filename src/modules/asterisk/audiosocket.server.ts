@@ -272,7 +272,7 @@ function processFramedBuffer(socket: net.Socket, chunk: Buffer, state: Connectio
 
           // Call center bulk: si la sesion pertenece a un grupo, la primera en
           // contestar se puentea al operador humano; las demas se cortan.
-          const bulkDecision = notifyBulkSessionAttached(state.sessionId);
+          const bulkDecision = await notifyBulkSessionAttached(state.sessionId);
           if (bulkDecision) {
             // Auditoria: el cliente contesto (attach = ANSWERED).
             callcenterAudit.markAnsweredBySession(state.sessionId).catch(() => undefined);

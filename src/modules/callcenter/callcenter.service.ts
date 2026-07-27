@@ -170,10 +170,10 @@ export async function createCampaign(input: {
  * seguian timbrando pasan a CANCELLED; sin ganador, un item que supero el ring
  * timeout se marca NO_ANSWER.
  */
-function reconcile(campaign: CampaignState): CampaignItem[] {
+async function reconcile(campaign: CampaignState): Promise<CampaignItem[]> {
   const transitioned: CampaignItem[] = [];
   if (!campaign.groupId) return transitioned;
-  const status = bulkGroupStatus(campaign.groupId);
+  const status = await bulkGroupStatus(campaign.groupId);
   const now = Date.now();
   const ringDeadline = env.CALLCENTER_RING_TIMEOUT_MS + NO_ANSWER_SLACK_MS;
   for (const item of campaign.items) {
@@ -218,7 +218,7 @@ export async function getCampaign(id: string): Promise<{
 } | null> {
   const campaign = campaigns.get(id);
   if (campaign) {
-    const transitioned = reconcile(campaign);
+    const transitioned = await reconcile(campaign);
     if (transitioned.length > 0) await persistTransitions(transitioned);
   }
 

@@ -296,35 +296,86 @@ export async function findChannelForSession(sessionId: string): Promise<string |
 export type TransferResult = { ok: boolean; channel?: string; message: string };
 
 /**
- * Puentea la llamada de una sesion al operador humano (TRANSFER_NUMBER):
- * redirige via AMI el canal que corre AudioSocket al contexto [diana-transfer],
- * que marca al operador por el trunk. El AudioSocket se cierra solo al salir el
- * canal de la aplicacion.
+ * Destino del puente (Fase A0). Hoy solo "external" esta cableado en el dialplan
+ * ([diana-transfer] marca TRANSFER_NUMBER por el trunk). "agent" y "queue" quedan
+ * PREPARADOS: el codigo arma el Setvar+Redirect correctos, pero los contextos
+ * [diana-agent-connect] / [diana-queue] aun no existen (llegan en A1/A2), por lo
+ * que hoy devuelven "no implementado" sin tocar el canal en vivo.
  */
-export async function redirectSessionToOperator(sessionId: string): Promise<TransferResult> {
-  if (!env.TRANSFER_NUMBER?.trim()) return { ok: false, message: "TRANSFER_NUMBER no configurado" };
-  if (env.ASTERISK_AMI_MODE === "mock") {
-    mockAmiState.originates += 0;
-    return { ok: true, channel: "Mock/transfer", message: "Transferencia simulada (AMI mock)" };
-  }
+export type RedirectTarget =
+  | { kind: "external"; number?: string }
+  | { kind: "agent"; endpoint: string }
+  | { kind: "queue"; queue: string };
+
+/** Ejecuta el Redirect AMI del canal de una sesion a un contexto/exten dado. */
+async function redirectChannel(
+  sessionId: string,
+  route: { context: string; exten: string; priority: number; setVars?: Record<string, string> }
+): Promise<TransferResult> {
   const channel = await findChannelForSession(sessionId);
   if (!channel) return { ok: false, message: `No se encontro canal activo para la sesion ${sessionId}` };
 
   const socket = await connectAmi();
   try {
+    for (const [variable, value] of Object.entries(route.setVars ?? {})) {
+      writeAmiAction(socket, { Action: "Setvar", Channel: channel, Variable: variable, Value: value, ActionID: `setvar-${randomUUID()}` });
+      await readAmiResponse(socket, 4_000).catch(() => null);
+    }
     writeAmiAction(socket, {
       Action: "Redirect",
       Channel: channel,
-      Context: "diana-transfer",
-      Exten: "s",
-      Priority: 1,
+      Context: route.context,
+      Exten: route.exten,
+      Priority: route.priority,
       ActionID: `redirect-${randomUUID()}`
     });
     const response = await readAmiResponse(socket, 6_000);
     const ok = response.response?.toLowerCase() === "success";
-    return { ok, channel, message: response.message ?? (ok ? "Canal redirigido a operador" : "Redirect rechazado") };
+    return { ok, channel, message: response.message ?? (ok ? `Canal redirigido a [${route.context}]` : "Redirect rechazado") };
   } finally {
     writeAmiAction(socket, { Action: "Logoff", ActionID: `logoff-${randomUUID()}` });
     socket.end();
   }
+}
+
+/**
+ * Puentea la llamada de una sesion a un destino parametrizado (agente | cola |
+ * numero externo). Reemplaza al antiguo redirectSessionToOperator, que ahora es
+ * un wrapper sobre este con kind:"external".
+ */
+export async function redirectSessionToTarget(sessionId: string, target: RedirectTarget): Promise<TransferResult> {
+  switch (target.kind) {
+    case "external": {
+      // Comportamiento historico intacto: guard por TRANSFER_NUMBER, branch mock,
+      // y Redirect a [diana-transfer] exten s prio 1 (el dialplan marca al operador).
+      if (!env.TRANSFER_NUMBER?.trim()) return { ok: false, message: "TRANSFER_NUMBER no configurado" };
+      if (env.ASTERISK_AMI_MODE === "mock") {
+        mockAmiState.originates += 0;
+        return { ok: true, channel: "Mock/transfer", message: "Transferencia simulada (AMI mock)" };
+      }
+      return redirectChannel(sessionId, { context: "diana-transfer", exten: "s", priority: 1 });
+    }
+    case "agent": {
+      // Preparado para A1: [diana-agent-connect] leera AGENT_ENDPOINT y hara Dial
+      // al softphone del agente. El contexto aun no existe en el dialplan.
+      return { ok: false, message: `Puente a agente (${target.endpoint}) no implementado aun: falta dialplan [diana-agent-connect]` };
+    }
+    case "queue": {
+      // Preparado para A2: [diana-queue] entrara a la cola con MOH (app_queue).
+      return { ok: false, message: `Puente a cola (${target.queue}) no implementado aun: falta dialplan [diana-queue]` };
+    }
+    default: {
+      const _exhaustive: never = target;
+      return { ok: false, message: "Destino de puente desconocido" };
+    }
+  }
+}
+
+/**
+ * Wrapper de compatibilidad: puentea al operador humano externo (TRANSFER_NUMBER)
+ * via el destino parametrizado. Se mantiene para no romper llamadas existentes
+ * (audiosocket bulk / warm-transfer).
+ */
+export async function redirectSessionToOperator(sessionId: string): Promise<TransferResult> {
+  return redirectSessionToTarget(sessionId, { kind: "external", number: env.TRANSFER_NUMBER });
 }

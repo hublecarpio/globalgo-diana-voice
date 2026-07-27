@@ -65,6 +65,10 @@ export async function buildApp() {
   await app.register(swaggerUi, { routePrefix: "/docs" });
   await registerTraceMiddleware(app);
 
+  // Fase B0: plugin de analitica (rollups + cache). Rutas /analytics/*.
+  const { analyticsRoutes } = await import("./modules/analytics/analytics.routes.js");
+  await app.register(analyticsRoutes);
+
   app.setErrorHandler((error, _request, reply) => {
     if (error instanceof HttpError) return reply.status(error.statusCode).send({ message: error.message });
     app.log.error(error);
@@ -212,7 +216,7 @@ export async function buildApp() {
   app.get("/voice/calls/bulk/:groupId", async (request) => {
     const params = z.object({ groupId: z.string() }).parse(request.params);
     const { bulkGroupStatus } = await import("./modules/voice/bulk-dialer.js");
-    const status = bulkGroupStatus(params.groupId);
+    const status = await bulkGroupStatus(params.groupId);
     if (!status) throw new HttpError(404, "Bulk group not found");
     return status;
   });

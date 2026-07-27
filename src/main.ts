@@ -4,11 +4,14 @@ import { startAudioSocketServer } from "./modules/asterisk/audiosocket.server.js
 import { startMockAmiServer } from "./modules/asterisk/ami.mock-server.js";
 import { startAmiEventListener } from "./modules/asterisk/ami-events.js";
 import { startOutboundRetryWorker } from "./modules/voice/voice-orchestrator.service.js";
+import { startAnalyticsRollupWorker } from "./modules/analytics/analytics.rollup.worker.js";
 
 const app = await buildApp();
 await app.listen({ port: env.PORT, host: env.HOST });
 await startMockAmiServer();
 await startAudioSocketServer();
 startOutboundRetryWorker();
+// Fase B0: worker de rollup incremental (gateado por ANALYTICS_ROLLUP_ENABLED; no en tests).
+startAnalyticsRollupWorker();
 // Listener AMI de auditoria de ciclo de vida (solo con Asterisk real; no en mock).
 startAmiEventListener();

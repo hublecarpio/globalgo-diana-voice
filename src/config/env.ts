@@ -84,6 +84,10 @@ const envSchema = z.object({
   OUTBOUND_RETRY_ENABLED: envBoolean.default(true),
   OUTBOUND_MIN_ATTEMPTS: z.coerce.number().default(5),
   OUTBOUND_RETRY_DELAYS_SECONDS: z.string().default("90,300,900,3600"),
+  // Fase B0 (analitica): worker de rollup incremental + cache de KPIs.
+  ANALYTICS_ROLLUP_ENABLED: envBoolean.default(true),
+  ANALYTICS_ROLLUP_INTERVAL_MS: z.coerce.number().int().positive().default(60_000),
+  ANALYTICS_LIVE_CACHE_TTL_SECONDS: z.coerce.number().int().min(1).default(15),
   TRANSFER_NUMBER: z.string().optional(),
   CALLCENTER_MAX_CONCURRENT: z.coerce.number().int().min(1).max(20).default(3),
   CALLCENTER_RING_TIMEOUT_MS: z.coerce.number().default(35_000),
