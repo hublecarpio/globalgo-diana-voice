@@ -47,4 +47,10 @@ envsubst '${ASTERISK_RTP_START} ${ASTERISK_RTP_END}' < /templates/rtp.conf.templ
 envsubst '${TRANSFER_NUMBER} ${ASTERISK_TRUNK_ENDPOINT}' < /templates/queues.conf.template > /etc/asterisk/queues.conf
 cp /templates/modules.conf.template /etc/asterisk/modules.conf
 
+# Grabacion universal del puente: MixMonitor escribe aqui y la API (mismo volumen
+# diana-storage montado en /app/storage) lo lee. Aseguramos el directorio padre;
+# MixMonitor crea el subdir por fecha si el padre existe. Asterisk corre como root
+# en este contenedor, asi que no hace falta chown.
+mkdir -p /app/storage/recordings/bridge
+
 exec asterisk -f -vvv

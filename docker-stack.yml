@@ -176,6 +176,11 @@ services:
       ASTERISK_RTP_START: ${ASTERISK_RTP_START:-10000}
       ASTERISK_RTP_END: ${ASTERISK_RTP_END:-10010}
       TRANSFER_NUMBER: ${TRANSFER_NUMBER:-}
+    # Mismo volumen que la API (API y Asterisk corren en el mismo nodo Swarm):
+    # MixMonitor escribe las grabaciones del puente en /app/storage/recordings/bridge
+    # y la API las lee/descarga desde el mismo volumen local.
+    volumes:
+      - diana-storage:/app/storage
     ports:
       - target: 5060
         published: 5060

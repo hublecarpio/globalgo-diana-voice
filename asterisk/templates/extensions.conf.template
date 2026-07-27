@@ -28,6 +28,16 @@ exten => _X.,1,NoOp(Outbound DIANA fallback dialplan)
 ; corria AudioSocket cuando DIANA transfiere la llamada.
 [diana-transfer]
 exten => s,1,NoOp(DIANA transfer to human operator ${TRANSFER_NUMBER})
+ ; Grabacion universal del puente asesor<->cliente. MixMonitor es un tap pasivo:
+ ; NO transcodifica ni altera la media (Asterisk relaya G.711 sin recodificar),
+ ; latencia imperceptible. b = graba solo cuando el canal esta en puente (evita
+ ; grabar el ringback/espera vacia). El nombre del archivo es el sessionId para
+ ; que la API lo halle por sesion; si la llamada no es de DIANA cae a UNIQUEID.
+ ; MIXMONITOR_STARTED evita doble grabacion cuando [diana-queue] cae aqui como
+ ; fallback (la variable de canal ya viene puesta en ese caso).
+ same => n,Set(REC_ID=${IF($["${DIANA_SESSION_ID}" != ""]?${DIANA_SESSION_ID}:${UNIQUEID})})
+ same => n,ExecIf($["${MIXMONITOR_STARTED}" != "1"]?MixMonitor(/app/storage/recordings/bridge/${STRFTIME(${EPOCH},,%Y-%m-%d)}/${REC_ID}.wav,b))
+ same => n,Set(MIXMONITOR_STARTED=1)
  ; r = ringback audible al cliente mientras timbra el operador (evita que
  ; cuelgue por el silencio); g = si el operador no contesta, el cliente no se
  ; corta seco sino que sigue el dialplan (aviso + colgado ordenado).
@@ -50,6 +60,12 @@ exten => _X.,1,NoOp(Ring operador ${EXTEN})
 [diana-queue]
 exten => s,1,NoOp(Cliente en espera -> cola diana-cobranza)
  same => n,Answer()
+ ; Grabacion universal (ver nota en [diana-transfer]). Tap pasivo, no degrada la
+ ; media. Arranca antes de encolar para capturar toda la conversacion con el
+ ; operador. Deja MIXMONITOR_STARTED=1 para no re-grabar si cae al fallback.
+ same => n,Set(REC_ID=${IF($["${DIANA_SESSION_ID}" != ""]?${DIANA_SESSION_ID}:${UNIQUEID})})
+ same => n,ExecIf($["${MIXMONITOR_STARTED}" != "1"]?MixMonitor(/app/storage/recordings/bridge/${STRFTIME(${EPOCH},,%Y-%m-%d)}/${REC_ID}.wav,b))
+ same => n,Set(MIXMONITOR_STARTED=1)
  ; t = permite al miembro (operador) transferir; ultimo arg = timeout total 180s.
  same => n,Queue(diana-cobranza,t,,,180)
  same => n,NoOp(Salida de cola: ${QUEUESTATUS})

@@ -1368,6 +1368,43 @@ pre {
   margin-bottom: 12px;
 }
 
+.recordingList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.recordingRow {
+  align-items: center;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.recordingRow > span {
+  color: var(--text);
+  font-size: 13px;
+}
+
+.recordingActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.recordingActions .ghostButton {
+  align-items: center;
+  display: inline-flex;
+  gap: 5px;
+  padding: 5px 10px;
+  text-decoration: none;
+}
+
+.transcriptActions {
+  margin-top: 12px;
+}
+
 .settingsGrid {
   display: grid;
   gap: 14px;

@@ -22,6 +22,7 @@ import {
   Users,
   CalendarDays,
   Database,
+  Download,
   Megaphone,
   Bug,
   Wallet,
@@ -400,7 +401,7 @@ function DemoView({ customers, campaigns, scenarios, selectedCustomerId, setSele
   );
 }
 
-function VoiceView({ customers, voiceConfig, voiceSessions, roles, openAiStatus, selectedCustomerId, setSelectedCustomerId, voiceText, setVoiceText, runVoiceDemo, runRealCall, checkOpenAi, voiceResult, running }: { customers: Row[]; voiceConfig: Row; voiceSessions: Row[]; roles: any; openAiStatus: any; selectedCustomerId: string; setSelectedCustomerId: (value: string) => void; voiceText: string; setVoiceText: (value: string) => void; runVoiceDemo: () => void; runRealCall: () => void; checkOpenAi: () => void; voiceResult: any; running: boolean }) {
+function VoiceView({ customers, voiceConfig, voiceSessions, roles, openAiStatus, selectedCustomerId, setSelectedCustomerId, voiceText, setVoiceText, runVoiceDemo, runRealCall, checkOpenAi, voiceResult, running, select }: { customers: Row[]; voiceConfig: Row; voiceSessions: Row[]; roles: any; openAiStatus: any; selectedCustomerId: string; setSelectedCustomerId: (value: string) => void; voiceText: string; setVoiceText: (value: string) => void; runVoiceDemo: () => void; runRealCall: () => void; checkOpenAi: () => void; voiceResult: any; running: boolean; select: (row: Row) => void }) {
   const account = voiceConfig?.telephonyAccounts?.[0];
   const audioSocket = voiceConfig?.audioSocket ?? {};
   const providers = voiceConfig?.providers ?? [];
@@ -477,7 +478,7 @@ function VoiceView({ customers, voiceConfig, voiceSessions, roles, openAiStatus,
       <section className="voiceGrid">
         <section className="panel">
           <div className="panelHeader"><h2>Sesiones recientes</h2><span className="muted">AudioSocket / dashboard</span></div>
-          <DataTable rows={voiceSessions} columns={[
+          <DataTable rows={voiceSessions} onRowClick={select} columns={[
             { key: "channelId", label: "Canal" },
             { key: "customer", label: "Cliente", render: (r) => r.customer?.fullName ?? "Sin cliente" },
             { key: "status", label: "Estado", render: (r) => <span className="pill stage1">{r.status}</span> },
@@ -1216,8 +1217,58 @@ function SettingsView({ holidays, whatsapp, integrations }: { holidays: Row[]; w
   return <section className="pageGrid"><section className="panel fullPanel"><div className="panelHeader"><div><h2>Configuracion</h2><p className="muted">Reglas operativas, feriados, canales y plantillas</p></div></div><div className="settingsGrid"><div><strong>Horario llamadas</strong><span>08:00 a 21:00</span></div><div><strong>Domingos</strong><span>No llamar</span></div><div><strong>Max intentos dia</strong><span>3 franjas</span></div><div><strong>Chatwoot</strong><span>{integrationLabel(integrations, "chatwoot")}</span></div><div><strong>WhatsApp</strong><span>{integrationLabel(integrations, "whatsapp")}</span></div><div><strong>SMS</strong><span>{integrationLabel(integrations, "sms")}</span></div></div></section><section className="panel fullPanel"><div className="panelHeader"><h2>Feriados</h2></div><DataTable rows={holidays} columns={[{ key: "date", label: "Fecha", render: (r) => dateLabel(r.date) }, { key: "name", label: "Nombre" }, { key: "active", label: "Activo", render: (r) => r.active ? "Si" : "No" }]} /></section><section className="panel fullPanel"><div className="panelHeader"><h2>Mensajes WhatsApp</h2></div><DataTable rows={whatsapp.slice(0, 12)} columns={[{ key: "templateName", label: "Plantilla" }, { key: "customer", label: "Cliente", render: (r) => r.customer?.fullName }, { key: "phoneTo", label: "Telefono" }, { key: "status", label: "Estado" }, { key: "sentAt", label: "Enviado", render: (r) => dateLabel(r.sentAt) }]} /></section></section>;
 }
 
+const RECORDING_LABELS: Record<string, string> = {
+  bridge: "Puente asesor-cliente",
+  outbound: "Voz DIANA",
+  "inbound-raw": "Cliente (crudo)",
+  "inbound-fed": "Cliente (filtrado)"
+};
+const RECORDING_ORDER = ["bridge", "outbound", "inbound-raw", "inbound-fed"];
+
+function RecordingActions({ sessionId }: { sessionId: string }) {
+  const [recordings, setRecordings] = React.useState<Array<{ kind: string; bytes: number }>>([]);
+  const [loading, setLoading] = React.useState(true);
+
+  React.useEffect(() => {
+    let active = true;
+    setLoading(true);
+    getJson<{ recordings?: Array<{ kind: string; bytes: number }> }>(`/voice/sessions/${sessionId}/recordings`, { recordings: [] })
+      .then((result) => { if (active) setRecordings(result?.recordings ?? []); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [sessionId]);
+
+  const sorted = [...recordings].sort((a, b) => RECORDING_ORDER.indexOf(a.kind) - RECORDING_ORDER.indexOf(b.kind));
+  const audioUrl = (kind: string, format: "wav" | "mp3") => `${apiBase}/voice/sessions/${sessionId}/recording?kind=${kind}&format=${format}`;
+
+  return (
+    <section className="detailBlock">
+      <h2>Grabaciones y transcripcion</h2>
+      {loading
+        ? <p className="muted">Buscando grabaciones...</p>
+        : sorted.length === 0
+          ? <p className="muted">Aun no hay grabacion de audio para esta sesion.</p>
+          : <div className="recordingList">
+              {sorted.map((rec) => (
+                <div key={rec.kind} className="recordingRow">
+                  <span>{RECORDING_LABELS[rec.kind] ?? rec.kind}</span>
+                  <div className="recordingActions">
+                    <a className="ghostButton" href={audioUrl(rec.kind, "wav")} download><Download size={14} /> WAV</a>
+                    <a className="ghostButton" href={audioUrl(rec.kind, "mp3")} download><Download size={14} /> MP3</a>
+                  </div>
+                </div>
+              ))}
+            </div>}
+      <div className="recordingActions transcriptActions">
+        <a className="ghostButton" href={`${apiBase}/voice/sessions/${sessionId}/transcript?format=txt`} download><FileText size={14} /> Descargar transcripcion</a>
+      </div>
+    </section>
+  );
+}
+
 function DetailDrawer({ title, data, onClose }: { title: string; data: any; onClose: () => void }) {
   if (!data) return null;
+  const sessionId: string | null = (data.turns !== undefined || data.direction !== undefined || data.channelId !== undefined) && data.id ? data.id : (data.sessionId ?? null);
   const transcript = data.transcript ?? data.call?.transcript;
   const aiSummary = data.summary ?? data.call?.summary;
   const summaryItems = [
@@ -1241,6 +1292,7 @@ function DetailDrawer({ title, data, onClose }: { title: string; data: any; onCl
       <div className="detailSummary">{summaryItems.map(([label, value]) => <div key={label}><strong>{label}</strong><span>{String(value)}</span></div>)}</div>
       {aiSummary && <section className="detailBlock"><h2>Resumen IA</h2><p>{aiSummary}</p></section>}
       {transcript && <section className="detailBlock"><h2>Conversacion</h2><p>{transcript}</p></section>}
+      {sessionId && <RecordingActions sessionId={sessionId} />}
     </aside>
   );
 }
@@ -1452,7 +1504,7 @@ function App() {
         {view === "dashboard" && <DashboardView summary={summary} customers={customers} calls={calls} campaigns={campaigns} promises={promises} dialerQueue={dialerQueue} navigate={setView} />}
         {view === "analytics" && <AnalyticsView />}
         {view === "demo" && <DemoView customers={customers} campaigns={campaigns} scenarios={scenarios} selectedCustomerId={selectedCustomerId} setSelectedCustomerId={setSelectedCustomerId} selectedScenario={selectedScenario} setSelectedScenario={setSelectedScenario} runDemo={runDemo} demoResult={demoResult} running={runningDemo} />}
-        {view === "voice" && <VoiceView customers={customers} voiceConfig={voiceConfig} voiceSessions={voiceSessions} roles={roles} openAiStatus={openAiStatus} selectedCustomerId={selectedCustomerId} setSelectedCustomerId={setSelectedCustomerId} voiceText={voiceText} setVoiceText={setVoiceText} runVoiceDemo={runVoiceDemo} runRealCall={runRealCall} checkOpenAi={checkOpenAi} voiceResult={voiceResult} running={runningVoice} />}
+        {view === "voice" && <VoiceView customers={customers} voiceConfig={voiceConfig} voiceSessions={voiceSessions} roles={roles} openAiStatus={openAiStatus} selectedCustomerId={selectedCustomerId} setSelectedCustomerId={setSelectedCustomerId} voiceText={voiceText} setVoiceText={setVoiceText} runVoiceDemo={runVoiceDemo} runRealCall={runRealCall} checkOpenAi={checkOpenAi} voiceResult={voiceResult} running={runningVoice} select={setSelected} />}
         {view === "customers" && <CustomersView customers={customers} asteriskStatus={asteriskStatus} select={setSelected} refresh={refresh} setActiveCustomerId={setSelectedCustomerId} selectedCustomerIds={selectedCustomerIds} setSelectedCustomerIds={setSelectedCustomerIds} openCampaigns={() => setView("campaigns")} />}
         {view === "campaigns" && <CampaignsView campaigns={campaigns} customers={customers} selectedCustomerIds={selectedCustomerIds} setSelectedCustomerIds={setSelectedCustomerIds} select={setSelected} refresh={refresh} openOperation={() => setView("dialer")} />}
         {view === "dialer" && <DialerView campaigns={campaigns} dialerQueue={dialerQueue} actionResult={dialerActionResult} running={runningCampaignId} runNext={runCampaignNext} runBatch={runCampaignBatch} select={setSelected} />}

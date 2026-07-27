@@ -7,6 +7,12 @@ autoload=yes
 load => res_musiconhold.so
 load => app_queue.so
 
+; Grabacion universal del puente asesor<->cliente: MixMonitor lo provee
+; app_mixmonitor.so. Con autoload=yes ya carga; lo declaramos explicito para
+; documentar la dependencia y garantizar que nunca quede en noload. Es un tap
+; pasivo, no transcodifica ni degrada la llamada.
+load => app_mixmonitor.so
+
 ; The stock sample configs reference optional custom CDR/CEL modules that are
 ; not needed for DIANA and emit startup errors when their sample files are empty.
 noload => cdr_custom.so

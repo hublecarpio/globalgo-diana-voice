@@ -1,4 +1,6 @@
 import bcrypt from "bcryptjs";
+import fs from "node:fs";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const prismaMock = vi.hoisted(() => {
@@ -1049,4 +1051,82 @@ describe("call center live listen WS", () => {
       await app.close();
     }
   }, 15000);
+});
+
+describe("Voice session recordings and transcript", () => {
+  const sessionId = "77777777-8888-9999-aaaa-bbbbbbbbbbbb";
+  let baseDir: string;
+  let bridgeFile: string;
+
+  beforeEach(async () => {
+    resetPrismaMock();
+    const { env } = await import("../../src/config/env.js");
+    baseDir = path.resolve(env.VOICE_RECORDING_DIR);
+    bridgeFile = path.join(baseDir, "bridge", "2026-07-27", `${sessionId}.wav`);
+  });
+
+  afterEach(() => {
+    fs.rmSync(path.join(baseDir, "bridge", "2026-07-27"), { recursive: true, force: true });
+    vi.clearAllMocks();
+  });
+
+  it("lists recordings, downloads WAV with the right headers, and 404s when missing", async () => {
+    const app = await makeApp();
+
+    // Sin archivo aun: lista vacia y descarga 404.
+    const empty = await app.inject({ method: "GET", url: `/voice/sessions/${sessionId}/recordings` });
+    expect(empty.statusCode).toBe(200);
+    expect(empty.json().recordings).toEqual([]);
+
+    const missing = await app.inject({ method: "GET", url: `/voice/sessions/${sessionId}/recording?kind=bridge&format=wav` });
+    expect(missing.statusCode).toBe(404);
+
+    // Colocamos el WAV del puente (lo que MixMonitor escribiria).
+    fs.mkdirSync(path.dirname(bridgeFile), { recursive: true });
+    fs.writeFileSync(bridgeFile, Buffer.from("RIFFxxxxWAVEfmt "));
+
+    const list = await app.inject({ method: "GET", url: `/voice/sessions/${sessionId}/recordings` });
+    expect(list.json().recordings.map((r: any) => r.kind)).toContain("bridge");
+
+    const wav = await app.inject({ method: "GET", url: `/voice/sessions/${sessionId}/recording?kind=bridge&format=wav` });
+    expect(wav.statusCode).toBe(200);
+    expect(wav.headers["content-type"]).toContain("audio/wav");
+    expect(wav.headers["content-disposition"]).toContain(`${sessionId}-bridge.wav`);
+
+    await app.close();
+  });
+
+  it("returns the transcript as JSON and as downloadable TXT", async () => {
+    const app = await makeApp();
+    prismaMock.voiceSession.findUnique.mockResolvedValue({
+      id: sessionId,
+      callId: null,
+      turns: [
+        { inputText: "Puedo pagar manana", outputText: "Perfecto, registro la promesa", createdAt: new Date("2026-07-27T10:00:00Z") }
+      ]
+    });
+
+    const json = await app.inject({ method: "GET", url: `/voice/sessions/${sessionId}/transcript?format=json` });
+    expect(json.statusCode).toBe(200);
+    expect(json.json().turns).toEqual([
+      { speaker: "CLIENTE", text: "Puedo pagar manana", at: "2026-07-27T10:00:00.000Z" },
+      { speaker: "DIANA", text: "Perfecto, registro la promesa", at: "2026-07-27T10:00:00.000Z" }
+    ]);
+
+    const txt = await app.inject({ method: "GET", url: `/voice/sessions/${sessionId}/transcript?format=txt` });
+    expect(txt.statusCode).toBe(200);
+    expect(txt.headers["content-type"]).toContain("text/plain");
+    expect(txt.headers["content-disposition"]).toContain(`${sessionId}-transcript.txt`);
+    expect(txt.body).toBe("CLIENTE: Puedo pagar manana\nDIANA: Perfecto, registro la promesa");
+
+    await app.close();
+  });
+
+  it("404s the transcript when the session does not exist", async () => {
+    const app = await makeApp();
+    prismaMock.voiceSession.findUnique.mockResolvedValue(null);
+    const res = await app.inject({ method: "GET", url: `/voice/sessions/${sessionId}/transcript?format=json` });
+    expect(res.statusCode).toBe(404);
+    await app.close();
+  });
 });

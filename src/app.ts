@@ -30,6 +30,7 @@ import { smsAdapter } from "./modules/sms/sms.adapter.js";
 import { checkOpenAiStatus, getVoiceProviderStatus, synthesizeSpeech, transcribeAudioBase64 } from "./modules/voice/openai-audio.service.js";
 import { finishVoiceSession, getVoiceRuntimeConfig, originateCustomerAsteriskCall, processVoiceTurn, runFailedOutboundFollowUp, startVoiceSession } from "./modules/voice/voice-orchestrator.service.js";
 import { LISTEN_HEADER, subscribe as subscribeListen } from "./modules/voice/live-listen.js";
+import { listSessionRecordings, openRecordingStream, readRecording, toMp3 } from "./modules/voice/recordings.service.js";
 import { whatsappAdapter } from "./modules/whatsapp/whatsapp.adapter.js";
 import { CallStatus, WhatsappTemplate } from "./shared/domain/enums.js";
 import { HttpError } from "./shared/errors/http-error.js";
@@ -299,6 +300,63 @@ export async function buildApp() {
     const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
     const body = z.object({ status: z.string().default("COMPLETED") }).parse(request.body ?? {});
     return finishVoiceSession(id, body.status);
+  });
+  // Grabaciones de la sesion (DIANA + puente asesor<->cliente via MixMonitor).
+  app.get("/voice/sessions/:sessionId/recordings", async (request) => {
+    const { sessionId } = z.object({ sessionId: z.string().uuid() }).parse(request.params);
+    const recordings = listSessionRecordings(sessionId).map((entry) => ({
+      kind: entry.kind,
+      bytes: entry.bytes,
+      exists: entry.exists
+    }));
+    return { sessionId, recordings };
+  });
+  app.get("/voice/sessions/:sessionId/recording", async (request, reply) => {
+    const { sessionId } = z.object({ sessionId: z.string().uuid() }).parse(request.params);
+    const query = z
+      .object({ kind: z.enum(["inbound-raw", "inbound-fed", "outbound", "bridge"]).default("bridge"), format: z.enum(["wav", "mp3"]).default("wav") })
+      .parse(request.query ?? {});
+    const entry = readRecording(sessionId, query.kind);
+    const filename = `${sessionId}-${query.kind}.${query.format}`;
+    reply.header("Content-Disposition", `attachment; filename="${filename}"`);
+    if (query.format === "mp3") {
+      const mp3 = await toMp3(entry.path);
+      reply.type("audio/mpeg");
+      return reply.send(mp3);
+    }
+    reply.type("audio/wav");
+    return reply.send(openRecordingStream(entry));
+  });
+  app.get("/voice/sessions/:sessionId/transcript", async (request, reply) => {
+    const { sessionId } = z.object({ sessionId: z.string().uuid() }).parse(request.params);
+    const query = z.object({ format: z.enum(["json", "txt"]).default("json") }).parse(request.query ?? {});
+    const session = await prisma.voiceSession.findUnique({
+      where: { id: sessionId },
+      include: { turns: { orderBy: { createdAt: "asc" } } }
+    });
+    if (!session) throw new HttpError(404, "Voice session not found");
+    // Cada VoiceTurn guarda el turno del cliente (inputText) y la respuesta de
+    // DIANA (outputText). Fallback a CallTurn si la sesion no tiene turnos pero si
+    // esta asociada a una llamada.
+    let lines: Array<{ speaker: string; text: string; at: string }> = [];
+    for (const turn of session.turns) {
+      if (turn.inputText) lines.push({ speaker: "CLIENTE", text: turn.inputText, at: turn.createdAt.toISOString() });
+      if (turn.outputText) lines.push({ speaker: "DIANA", text: turn.outputText, at: turn.createdAt.toISOString() });
+    }
+    if (lines.length === 0 && session.callId) {
+      const callTurns = await prisma.callTurn.findMany({ where: { callId: session.callId }, orderBy: { createdAt: "asc" } });
+      lines = callTurns.map((turn) => ({
+        speaker: turn.speaker === "DIANA" ? "DIANA" : "CLIENTE",
+        text: turn.message,
+        at: turn.createdAt.toISOString()
+      }));
+    }
+    if (query.format === "txt") {
+      reply.header("Content-Disposition", `attachment; filename="${sessionId}-transcript.txt"`);
+      reply.type("text/plain; charset=utf-8");
+      return reply.send(lines.map((line) => `${line.speaker}: ${line.text}`).join("\n"));
+    }
+    return { sessionId, turns: lines };
   });
   app.get("/voice/audiosocket/status", async () => ({
     started: audioSocketState.started,
