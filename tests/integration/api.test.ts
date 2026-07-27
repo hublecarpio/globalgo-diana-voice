@@ -40,7 +40,9 @@ const prismaMock = vi.hoisted(() => {
     qualityReview: delegate(),
     systemLog: delegate(),
     outboxEvent: delegate(),
-    holiday: delegate()
+    holiday: delegate(),
+    metricRollup: delegate(),
+    rollupCursor: delegate()
   };
 });
 
@@ -725,6 +727,90 @@ describe("DIANA API", () => {
     expect(greeting).not.toContain("3 cuotas");
     expect(greeting).not.toContain("720.00 soles");
   });
+});
+
+describe("analytics API (Fase B1)", () => {
+  beforeEach(resetPrismaMock);
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("serves KPIs, timeseries and distribution by profile and stage from rollups", async () => {
+    const app = await makeApp();
+    prismaMock.metricRollup.aggregate.mockResolvedValue({
+      _sum: {
+        dialed: 40,
+        answered: 30,
+        effectiveContact: 24,
+        noAnswer: 8,
+        failed: 2,
+        hangupEarly: 4,
+        hangupMid: 5,
+        hangupLate: 3,
+        promisesCount: 12,
+        promisesFulfilled: 7,
+        promisedAmount: 4200,
+        recoveredAmount: 2600,
+        totalDurationSeconds: 3200
+      }
+    });
+    prismaMock.metricRollup.groupBy.mockImplementation(({ by }: any) => {
+      if (by?.[0] === "delinquencyStage") {
+        return Promise.resolve([{ delinquencyStage: 1, _sum: { dialed: 25 } }, { delinquencyStage: 4, _sum: { dialed: 15 } }]);
+      }
+      if (by?.[0] === "detectedProfile") {
+        return Promise.resolve([{ detectedProfile: "COOPERATIVO", _sum: { dialed: 18 } }, { detectedProfile: "EVASIVO", _sum: { dialed: 22 } }]);
+      }
+      if (by?.[0] === "campaignRunId") {
+        return Promise.resolve([
+          { campaignRunId: "run-a", _sum: { dialed: 20, effectiveContact: 14, promisesCount: 8, promisedAmount: 3000, recoveredAmount: 1800 } },
+          { campaignRunId: "run-b", _sum: { dialed: 20, effectiveContact: 10, promisesCount: 4, promisedAmount: 1200, recoveredAmount: 800 } }
+        ]);
+      }
+      // timeseries groupBy bucketStart
+      return Promise.resolve([{ bucketStart: new Date("2026-07-20T13:00:00Z"), _sum: { effectiveContact: 9 } }]);
+    });
+
+    const kpis = await app.inject({ method: "GET", url: "/analytics/kpis?campaignRunId=b1-kpis" });
+    expect(kpis.statusCode).toBe(200);
+    expect(kpis.json()).toEqual(expect.objectContaining({ dialed: 40, effectiveContact: 24, recoveredAmount: 2600, averageDurationSeconds: 80 }));
+
+    const ts = await app.inject({ method: "GET", url: "/analytics/timeseries?metric=effectiveContact&campaignRunId=b1-ts" });
+    expect(ts.statusCode).toBe(200);
+    expect(ts.json().metric).toBe("effectiveContact");
+    expect(ts.json().points[0]).toEqual({ bucketStart: "2026-07-20T13:00:00.000Z", value: 9 });
+
+    const byProfile = await app.inject({ method: "GET", url: "/analytics/distribution?dimension=detectedProfile&campaignRunId=b1-p" });
+    expect(byProfile.statusCode).toBe(200);
+    expect(byProfile.json()).toEqual({ dimension: "detectedProfile", buckets: [{ key: "COOPERATIVO", dialed: 18 }, { key: "EVASIVO", dialed: 22 }] });
+
+    const byStage = await app.inject({ method: "GET", url: "/analytics/distribution?dimension=delinquencyStage&campaignRunId=b1-s" });
+    expect(byStage.statusCode).toBe(200);
+    expect(byStage.json()).toEqual({ dimension: "delinquencyStage", buckets: [{ key: "1", dialed: 25 }, { key: "4", dialed: 15 }] });
+
+    const byCampaign = await app.inject({ method: "GET", url: "/analytics/kpis-by-campaign?from=2026-07-01T00:00:00Z" });
+    expect(byCampaign.statusCode).toBe(200);
+    // ordenado por recuperado desc: run-a (1800) antes que run-b (800)
+    expect(byCampaign.json().rows.map((r: any) => r.campaignRunId)).toEqual(["run-a", "run-b"]);
+    expect(byCampaign.json().rows[0]).toEqual(expect.objectContaining({ effectiveContact: 14, promisesCount: 8, recoveredAmount: 1800 }));
+    await app.close();
+  });
+
+  it("streams an initial KPI snapshot over SSE and closes cleanly in test mode", async () => {
+    const app = await makeApp();
+    prismaMock.metricRollup.aggregate.mockResolvedValue({ _sum: { dialed: 5, recoveredAmount: 300, totalDurationSeconds: 100 } });
+
+    const response = await app.inject({ method: "GET", url: "/analytics/stream?campaignRunId=b1-sse" });
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["content-type"]).toContain("text/event-stream");
+    expect(response.body).toContain("event: kpis");
+    const dataLine = response.body.split("\n").find((line) => line.startsWith("data: "));
+    expect(dataLine).toBeTruthy();
+    const snapshot = JSON.parse(dataLine!.slice("data: ".length));
+    expect(snapshot.kpis.dialed).toBe(5);
+    expect(snapshot).toHaveProperty("generatedAt");
+    await app.close();
+  }, 10_000);
 });
 
 describe("scripts API", () => {

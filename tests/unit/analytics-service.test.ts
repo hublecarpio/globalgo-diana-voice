@@ -25,7 +25,7 @@ const prismaMock = vi.hoisted(() => {
 });
 vi.mock("../../src/config/database.js", () => ({ prisma: prismaMock }));
 
-import { dashboardSummary, getKpis } from "../../src/modules/analytics/analytics.service.js";
+import { dashboardSummary, getDistribution, getKpis, getLiveSnapshot } from "../../src/modules/analytics/analytics.service.js";
 
 const ROLLUP_SUM = {
   _sum: {
@@ -56,6 +56,33 @@ describe("analytics.service getKpis", () => {
     expect(kpis.answered).toBe(7);
     expect(kpis.promisedAmount).toBe(1500);
     expect(kpis.averageDurationSeconds).toBe(70); // 700 / 10
+  });
+});
+
+describe("analytics.service getDistribution", () => {
+  it("agrupa por tramo de mora devolviendo la clave como texto", async () => {
+    prismaMock.metricRollup.groupBy.mockResolvedValue([
+      { delinquencyStage: 1, _sum: { dialed: 12 } },
+      { delinquencyStage: 4, _sum: { dialed: 5 } },
+      { delinquencyStage: null, _sum: { dialed: 2 } }
+    ]);
+    const buckets = await getDistribution({ dimension: "delinquencyStage" });
+    expect(buckets).toEqual([
+      { key: "1", dialed: 12 },
+      { key: "4", dialed: 5 },
+      { key: null, dialed: 2 }
+    ]);
+    expect(prismaMock.metricRollup.groupBy).toHaveBeenCalledWith(expect.objectContaining({ by: ["delinquencyStage"] }));
+  });
+});
+
+describe("analytics.service getLiveSnapshot", () => {
+  it("devuelve KPIs del rango con sello de tiempo para el stream SSE", async () => {
+    const snapshot = await getLiveSnapshot({ from: new Date("2026-06-01T00:00:00Z") });
+    expect(snapshot.kpis.dialed).toBe(10);
+    expect(snapshot.kpis.recoveredAmount).toBe(800);
+    expect(typeof snapshot.generatedAt).toBe("string");
+    expect(Number.isNaN(Date.parse(snapshot.generatedAt))).toBe(false);
   });
 });
 

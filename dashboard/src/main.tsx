@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import {
   Activity,
   AlertTriangle,
+  BarChart3,
   Bell,
   CheckCircle2,
   ChevronDown,
@@ -33,11 +34,12 @@ import "./styles.css";
 import logo from "./globalgo-logo.png";
 import { staticDemoEnabled, staticGet, staticPatch, staticPost } from "./demoStore";
 import CallCenterView from "./CallCenterView";
+import AnalyticsView from "./AnalyticsView";
 
 const apiBase = import.meta.env.VITE_API_URL ?? "http://localhost:3000";
 const useStaticDemo = staticDemoEnabled();
 
-type View = "dashboard" | "demo" | "voice" | "customers" | "campaigns" | "dialer" | "callcenter" | "calls" | "promises" | "escalations" | "scripts" | "quality" | "debug" | "settings";
+type View = "dashboard" | "analytics" | "demo" | "voice" | "customers" | "campaigns" | "dialer" | "callcenter" | "calls" | "promises" | "escalations" | "scripts" | "quality" | "debug" | "settings";
 type Row = Record<string, any>;
 type GroupCount<T extends string> = { _count: number } & Record<T, string | number | null>;
 type Summary = {
@@ -141,6 +143,7 @@ const emptyCustomerForm: CustomerForm = {
 
 const navItems: Array<{ view: View; label: string; icon: typeof Home }> = [
   { view: "dashboard", label: "Dashboard", icon: Home },
+  { view: "analytics", label: "Analítica", icon: BarChart3 },
   { view: "customers", label: "Clientes", icon: Users },
   { view: "campaigns", label: "Campañas", icon: Megaphone },
   { view: "dialer", label: "Cola de llamadas", icon: Phone },
@@ -1421,6 +1424,7 @@ function App() {
   const title = navItems.find((item) => item.view === view)?.label ?? "Dashboard";
   const subtitle: Partial<Record<View, string>> = {
     dashboard: "Resumen de la operacion de cobranza",
+    analytics: "KPIs en tiempo real: recuperado, contacto, promesas y cuelgues",
     customers: "Alta, seleccion y contacto de clientes",
     campaigns: "Grupos de clientes y reglas de llamada",
     dialer: "Ejecucion y seguimiento de llamadas",
@@ -1446,6 +1450,7 @@ function App() {
       <section className="content">
         <header className="topbar"><div><h1>{title}</h1><p>{subtitle[view] ?? "Gestion de cobranza DIANA"}{useStaticDemo ? " | demo estatica" : ""}</p></div><div className="topActions"><button className="iconButton" title="Refrescar" onClick={refresh}><Activity size={18} /></button><button className="iconButton alert" title="Alertas"><Bell size={18} /><span /></button><button className="userChip userButton" onClick={logout} type="button"><span>{session.user.name.slice(0, 2).toUpperCase()}</span><div><strong>{session.user.name}</strong><small>{session.user.role}</small></div><ChevronDown size={15} /></button></div></header>
         {view === "dashboard" && <DashboardView summary={summary} customers={customers} calls={calls} campaigns={campaigns} promises={promises} dialerQueue={dialerQueue} navigate={setView} />}
+        {view === "analytics" && <AnalyticsView />}
         {view === "demo" && <DemoView customers={customers} campaigns={campaigns} scenarios={scenarios} selectedCustomerId={selectedCustomerId} setSelectedCustomerId={setSelectedCustomerId} selectedScenario={selectedScenario} setSelectedScenario={setSelectedScenario} runDemo={runDemo} demoResult={demoResult} running={runningDemo} />}
         {view === "voice" && <VoiceView customers={customers} voiceConfig={voiceConfig} voiceSessions={voiceSessions} roles={roles} openAiStatus={openAiStatus} selectedCustomerId={selectedCustomerId} setSelectedCustomerId={setSelectedCustomerId} voiceText={voiceText} setVoiceText={setVoiceText} runVoiceDemo={runVoiceDemo} runRealCall={runRealCall} checkOpenAi={checkOpenAi} voiceResult={voiceResult} running={runningVoice} />}
         {view === "customers" && <CustomersView customers={customers} asteriskStatus={asteriskStatus} select={setSelected} refresh={refresh} setActiveCustomerId={setSelectedCustomerId} selectedCustomerIds={selectedCustomerIds} setSelectedCustomerIds={setSelectedCustomerIds} openCampaigns={() => setView("campaigns")} />}

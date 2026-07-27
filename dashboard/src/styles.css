@@ -2479,3 +2479,159 @@ td input[type="checkbox"],
 .listenStop {
   color: var(--rojo);
 }
+
+/* ==========================================================================
+   Vista Analitica (Fase B1) — KPIs en tiempo real.
+   Reutiliza tokens y semantica de color del Design System (§1/§6):
+   verde = recuperacion/exito · cian = llamadas/contacto · ambar = promesas ·
+   rojo = caida/cuelgue · slate = neutro/total.
+   ========================================================================== */
+.analyticsPage { padding-top: 24px; }
+
+/* Barra de filtros + estado en vivo */
+.anFilters { padding: 16px 20px; }
+.anFilterRow {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px 20px;
+}
+.anRangeTabs {
+  background: var(--line2);
+  border-radius: 9px;
+  display: inline-flex;
+  gap: 4px;
+  padding: 4px;
+}
+.anRangeTabs button {
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  color: var(--mut);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 7px 14px;
+}
+.anRangeTabs button.active {
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(33, 30, 24, 0.08);
+  color: var(--ink);
+}
+.anCampaignField {
+  color: var(--mut);
+  display: flex;
+  flex-direction: column;
+  font-size: 11.5px;
+  gap: 5px;
+}
+.anCampaignField input {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-size: 13px;
+  min-height: 34px;
+  padding: 0 11px;
+}
+.anLiveBadge {
+  align-items: center;
+  background: var(--line2);
+  border-radius: 99px;
+  color: var(--mut);
+  display: inline-flex;
+  font-size: 12.5px;
+  font-weight: 600;
+  gap: 7px;
+  margin-left: auto;
+  padding: 7px 13px;
+}
+.anLiveBadge.live { background: var(--verde-bg); color: var(--verde); }
+.anLiveBadge.bad { background: var(--rojo-bg); color: var(--rojo); }
+.anLiveBadge em { font-style: normal; opacity: 0.8; }
+
+/* KPI hero (una sola metrica protagonista, DS §5) */
+.anHero {
+  background: var(--verde-bg);
+  border: 1px solid #BDE6CD;
+  border-left: 4px solid var(--verde);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  padding: 22px 24px;
+}
+.anHero .statIcon { background: #fff; color: var(--verde); height: 40px; width: 40px; }
+.anHero p {
+  color: #2A7A4E;
+  font-size: 13px;
+  letter-spacing: 0.06em;
+  margin-top: 12px;
+  text-transform: uppercase;
+}
+.anHero strong {
+  color: var(--verde);
+  display: block;
+  font-family: "Space Grotesk", "Inter", sans-serif;
+  font-size: clamp(38px, 8vw, 52px);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.05;
+  margin-top: 4px;
+  white-space: nowrap;
+}
+.anHero small { color: #2A7A4E; display: block; font-size: 13px; margin-top: 8px; }
+
+/* Fila de KPIs de contexto */
+.anKpis {
+  display: grid;
+  gap: 20px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.anKpis .statCard { min-height: 120px; }
+.anHint { color: var(--mut); }
+
+/* Charts (2x2 en escritorio) */
+.anCharts {
+  display: grid;
+  gap: 20px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.anChartBox { position: relative; width: 100%; }
+.anChartBox svg { display: block; height: auto; width: 100%; }
+
+/* Barra apilada de cuelgues por franja (DS §8) */
+.anStack { display: grid; gap: 16px; padding-top: 6px; }
+.anStackBar {
+  background: var(--line2);
+  border-radius: 8px;
+  display: flex;
+  height: 26px;
+  overflow: hidden;
+  width: 100%;
+}
+.anStackBar span { display: block; height: 100%; }
+.anStackLegend { display: grid; gap: 10px; }
+.anStackLegend div {
+  align-items: center;
+  display: grid;
+  gap: 9px;
+  grid-template-columns: 12px 1fr auto;
+}
+.anStackLegend i { border-radius: 4px; height: 12px; width: 12px; }
+.anStackLegend span { color: var(--mut); font-size: 13px; }
+.anStackLegend strong { font-family: "IBM Plex Mono", monospace; font-variant-numeric: tabular-nums; }
+
+.anCountBadge {
+  align-items: center;
+  color: var(--mut);
+  display: inline-flex;
+  font-size: 12.5px;
+  gap: 6px;
+}
+
+@media (max-width: 1024px) {
+  .anKpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .anCharts { grid-template-columns: 1fr; }
+}
+@media (max-width: 640px) {
+  .analyticsPage { padding-left: 16px; padding-right: 16px; }
+  .anKpis { grid-template-columns: 1fr; }
+  .anLiveBadge { margin-left: 0; }
+}

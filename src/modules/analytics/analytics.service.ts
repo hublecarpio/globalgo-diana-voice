@@ -188,23 +188,83 @@ export async function getTimeseries(input: { metric: string; from?: Date; to?: D
   });
 }
 
-/** Distribucion por dimension (hoy: detectedProfile). Sirve a /analytics/distribution. */
-export async function getDistribution(input: { dimension: string }): Promise<Array<{ key: string | null; dialed: number }>> {
-  const dimension = "detectedProfile";
-  return cached(`analytics:live:dist:${dimension}`, CACHE_TTL, async () => {
+// Dimensiones permitidas para /analytics/distribution: por perfil detectado y
+// por tramo de mora. Cualquier otra cae a "detectedProfile" (comportamiento B0).
+const DISTRIBUTION_DIMENSIONS = new Set(["detectedProfile", "delinquencyStage"]);
+
+/**
+ * Distribucion por dimension (detectedProfile | delinquencyStage). Sirve a
+ * /analytics/distribution. Cache corta. Acepta filtro opcional de rango/campana.
+ */
+export async function getDistribution(input: { dimension: string; from?: Date; to?: Date; campaignRunId?: string }): Promise<Array<{ key: string | null; dialed: number }>> {
+  const dimension = DISTRIBUTION_DIMENSIONS.has(input.dimension) ? input.dimension : "detectedProfile";
+  const scope = JSON.stringify({ d: dimension, f: input.from?.toISOString() ?? null, t: input.to?.toISOString() ?? null, c: input.campaignRunId ?? null });
+  return cached(`analytics:live:dist:${scope}`, CACHE_TTL, async () => {
     try {
       const rows = (await (prisma.metricRollup.groupBy as any)({
         by: [dimension],
+        where: buildRollupWhere(input),
         _sum: { dialed: true }
       })) as Array<Record<string, unknown> & { _sum: { dialed: number | null } }>;
-      return rows.map((row) => ({
-        key: (row[dimension] as string | null) ?? null,
-        dialed: Number(row._sum?.dialed ?? 0)
-      }));
+      return rows.map((row) => {
+        const raw = row[dimension] as string | number | null;
+        return {
+          key: raw === null || raw === undefined ? null : String(raw),
+          dialed: Number(row._sum?.dialed ?? 0)
+        };
+      });
     } catch {
       return [];
     }
   });
+}
+
+export type CampaignKpiRow = {
+  campaignRunId: string | null;
+  dialed: number;
+  effectiveContact: number;
+  promisesCount: number;
+  promisedAmount: number;
+  recoveredAmount: number;
+};
+
+/**
+ * Ranking por campana (campaignRunId) desde rollups. Alimenta la tabla de la
+ * vista Analitica (contacto %, promesas, recuperado). Cache corta compartida.
+ */
+export async function getKpisByCampaign(input: { from?: Date; to?: Date } = {}): Promise<CampaignKpiRow[]> {
+  const scope = JSON.stringify({ f: input.from?.toISOString() ?? null, t: input.to?.toISOString() ?? null });
+  return cached(`analytics:live:by-campaign:${scope}`, CACHE_TTL, async () => {
+    try {
+      const rows = (await (prisma.metricRollup.groupBy as any)({
+        by: ["campaignRunId"],
+        where: buildRollupWhere(input),
+        _sum: { dialed: true, effectiveContact: true, promisesCount: true, promisedAmount: true, recoveredAmount: true }
+      })) as Array<{ campaignRunId: string | null; _sum: Record<string, unknown> }>;
+      return rows
+        .map((row) => ({
+          campaignRunId: row.campaignRunId ?? null,
+          dialed: Number(row._sum?.dialed ?? 0),
+          effectiveContact: Number(row._sum?.effectiveContact ?? 0),
+          promisesCount: Number(row._sum?.promisesCount ?? 0),
+          promisedAmount: Number(row._sum?.promisedAmount ?? 0),
+          recoveredAmount: Number(row._sum?.recoveredAmount ?? 0)
+        }))
+        .sort((a, b) => b.recoveredAmount - a.recoveredAmount);
+    } catch {
+      return [];
+    }
+  });
+}
+
+/**
+ * Snapshot en vivo para el stream SSE (/analytics/stream): KPIs del rango + sello
+ * de tiempo. Reusa getKpis (mismo cache Redis), asi la conexion SSE no agrega
+ * carga extra a Postgres mas alla del refresco del cache compartido.
+ */
+export async function getLiveSnapshot(input: { from?: Date; to?: Date; campaignRunId?: string; stage?: number } = {}): Promise<{ generatedAt: string; kpis: KpiCounters }> {
+  const kpis = await getKpis(input);
+  return { generatedAt: new Date().toISOString(), kpis };
 }
 
 // ---------------------------------------------------------------------------
