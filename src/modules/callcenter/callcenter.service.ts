@@ -4,7 +4,20 @@ import { env } from "../../config/env.js";
 import { logger } from "../../config/logger.js";
 import { HttpError } from "../../shared/errors/http-error.js";
 import { bulkGroupStatus, startBulkDial } from "../voice/bulk-dialer.js";
+import { normalizeOutboundPhoneNumber } from "../asterisk/ami.client.js";
 import * as audit from "./callcenter.audit.js";
+
+/**
+ * Variantes del telefono para tolerar formatos: como lo dieron, en E.164 peruano
+ * (51 + 9 digitos) y en local de 9 digitos. La cartera puede tener el numero con
+ * o sin prefijo 51, por eso matcheamos contra todas.
+ */
+export function phoneVariants(phone: string): string[] {
+  const digits = phone.replace(/\D/g, "");
+  const e164 = normalizeOutboundPhoneNumber(phone); // 51#########
+  const local9 = e164.startsWith("51") ? e164.slice(2) : digits;
+  return Array.from(new Set([phone.trim(), digits, e164, local9].filter(Boolean)));
+}
 
 /**
  * Servicio de call center para el dashboard de supervision (QA). Envuelve el
@@ -63,8 +76,9 @@ function pruneCampaigns(now = Date.now()) {
 }
 
 async function resolveCustomer(phone: string) {
+  const variants = phoneVariants(phone);
   return prisma.customer.findFirst({
-    where: { OR: [{ phonePrimary: phone }, { phoneWhatsapp: phone }] }
+    where: { OR: [{ phonePrimary: { in: variants } }, { phoneWhatsapp: { in: variants } }] }
   });
 }
 

@@ -23,7 +23,7 @@ migrar estado en memoria a Redis; Asterisk única instancia = techo de escala (f
 ## Pista B — Analítica, costos y alertas
 - B0 Fundaciones: rollups incrementales (MetricRollup/RollupCursor) + cache Redis → elimina el cuello de botella del dashboard actual.
 - B1 KPIs en tiempo real (SSE): contacto, promesas, recuperación, cuelgues por franja.
-- B2 Módulo de costos (tarifas por DID/destino, minutos, costo/llamada, proyección).
+- ~~B2 Módulo de costos~~ — DESCARTADO (interno de GlobalGo, 2026-07-27).
 - B3 Alertas de uso y desempeño (motor de umbrales + badge de campana).
 
 ## Pista C — Email y cumplimiento (+ conector de pagos, al final)

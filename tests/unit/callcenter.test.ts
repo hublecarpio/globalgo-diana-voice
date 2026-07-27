@@ -111,3 +111,15 @@ describe("callcenter bridgeSingle", () => {
     expect(bulkMock.startBulkDial).not.toHaveBeenCalled();
   });
 });
+
+describe("phoneVariants (tolerancia de formato E.164/local)", () => {
+  it("genera variantes con y sin prefijo 51 para matchear la cartera", async () => {
+    const { phoneVariants } = await import("../../src/modules/callcenter/callcenter.service.js");
+    const v1 = phoneVariants("51992544801");
+    expect(v1).toContain("51992544801");
+    expect(v1).toContain("992544801");   // local 9 digitos (como esta en cartera)
+    const v2 = phoneVariants("922978656");
+    expect(v2).toContain("922978656");
+    expect(v2).toContain("51922978656"); // E.164
+  });
+});
