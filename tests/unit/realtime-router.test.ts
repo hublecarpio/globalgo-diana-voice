@@ -1044,3 +1044,149 @@ describe("RealtimeFlowRouter — cap de processedCallIds", () => {
     router.dispose();
   });
 });
+
+// ---------------------------------------------------------------------------
+// Fase 2A: TURNO LOGICO vs PLAYBACK. Un barge-in invalida el audio pero no el
+// turno; una intervencion nueva (clasificacion/silencio) sustituye al turno y
+// bloquea requestEnd/transfer/hangup y el avance de FSM de resultados obsoletos.
+// ---------------------------------------------------------------------------
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => { resolve = r; });
+  return { promise, resolve };
+}
+
+describe("Fase 2A — turno logico, tools y requestEnd", () => {
+  it("T1: requestEnd (hangup) de un turno superado NO se ejecuta", async () => {
+    const toolGate = deferred<{ output: string }>();
+    const host = makeHost({ runTool: vi.fn(() => toolGate.promise) });
+    const engine = makeEngine((intent) =>
+      intent.name === "PROMESA"
+        ? { actions: [{ type: "tool", name: "register_promise", args: {} }, { type: "hangup" }], state: "CIERRE" }
+        : { actions: [{ type: "none" }], state: "SITUACION" });
+    const router = createRealtimeFlowRouter(makeSession(), host, {
+      engine, repo: { getActiveBlock: vi.fn(async () => null), markUsed: vi.fn(async () => undefined) }, synthesize: vi.fn(async () => PCM)
+    });
+    const turn1 = router.onFunctionCall({ name: "clasificar", call_id: "t1", arguments: JSON.stringify({ intent: "PROMESA", slots: { fecha: "el viernes", monto: 100 } }) });
+    // Turno 2 llega mientras la tool del turno 1 sigue en vuelo.
+    await router.onFunctionCall({ name: "clasificar", call_id: "t2", arguments: JSON.stringify({ intent: "ACEPTA" }) });
+    toolGate.resolve({ output: JSON.stringify({ ok: true }) });
+    await turn1;
+    expect(host.runTool).toHaveBeenCalledTimes(1);   // el efecto durable si corrio
+    expect(host.requestEnd).not.toHaveBeenCalled();  // el hangup obsoleto NO
+    router.dispose();
+  });
+
+  it("T2: transfer (endCall) de un turno superado NO comienza", async () => {
+    const toolGate = deferred<{ output: string; endCall: "transfer" }>();
+    const host = makeHost({ runTool: vi.fn(() => toolGate.promise) });
+    const engine = makeEngine((intent) =>
+      intent.name === "HUMANO"
+        ? { actions: [{ type: "tool", name: "transferir_humano", args: {} }], state: "CIERRE" }
+        : { actions: [{ type: "none" }], state: "SITUACION" });
+    const router = createRealtimeFlowRouter(makeSession(), host, {
+      engine, repo: { getActiveBlock: vi.fn(async () => null), markUsed: vi.fn(async () => undefined) }, synthesize: vi.fn(async () => PCM)
+    });
+    const turn1 = router.onFunctionCall({ name: "clasificar", call_id: "t1", arguments: JSON.stringify({ intent: "HUMANO" }) });
+    await router.onFunctionCall({ name: "clasificar", call_id: "t2", arguments: JSON.stringify({ intent: "ACEPTA" }) });
+    toolGate.resolve({ output: JSON.stringify({ ok: true }), endCall: "transfer" });
+    await turn1;
+    expect(host.requestEnd).not.toHaveBeenCalled();
+    router.dispose();
+  });
+
+  it("T3: tool durable + barge-in → promesa 1 vez, TTS de confirmacion cancelado", async () => {
+    const blockGate = deferred<any>();
+    const host = makeHost({ playbackBusy: vi.fn(() => true), runTool: vi.fn(async () => ({ output: JSON.stringify({ ok: true }) })) });
+    const engine = makeEngine(() => ({ actions: [{ type: "tool", name: "register_promise", args: {} }, { type: "play", key: "t2.cierre" }], state: "CIERRE" }));
+    const router = createRealtimeFlowRouter(makeSession(), host, {
+      engine, repo: { getActiveBlock: vi.fn(() => blockGate.promise), markUsed: vi.fn(async () => undefined) }, synthesize: vi.fn(async () => PCM)
+    });
+    const turn1 = router.onFunctionCall({ name: "clasificar", call_id: "p1", arguments: JSON.stringify({ intent: "PROMESA", slots: { fecha: "el viernes", monto: 100 } }) });
+    // El cliente interrumpe mientras se resuelve el bloque de cierre.
+    router.onSpeechStarted();
+    blockGate.resolve({ block: { variant: 1, text: "cierre" }, pcm: PCM });
+    await turn1;
+    expect(host.runTool).toHaveBeenCalledTimes(1);   // promesa guardada 1 vez
+    expect(host.enqueuePcm).not.toHaveBeenCalled();  // TTS viejo cancelado por barge-in
+    router.dispose();
+  });
+
+  it("T4/T5: validate_identity obsoleto NO avanza la FSM del turno nuevo", async () => {
+    const toolGate = deferred<{ output: string }>();
+    const host = makeHost({ runTool: vi.fn(() => toolGate.promise) });
+    const engine = makeEngine((intent) => {
+      if (intent.name === "FECHA_NACIMIENTO") return { actions: [{ type: "tool", name: "validate_identity", args: {} }], state: "VALIDACION" };
+      if (intent.name === "QUIEN_ERES") return { actions: [{ type: "none" }], state: "SITUACION" };
+      return { actions: [{ type: "none" }], state: "GANCHO" };
+    });
+    const router = createRealtimeFlowRouter(makeSession(), host, {
+      engine, repo: { getActiveBlock: vi.fn(async () => null), markUsed: vi.fn(async () => undefined) }, synthesize: vi.fn(async () => PCM)
+    });
+    const turn1 = router.onFunctionCall({ name: "clasificar", call_id: "v1", arguments: JSON.stringify({ intent: "FECHA_NACIMIENTO", slots: { fecha: "doce de mayo" } }) });
+    // Turno 2 fija el estado conversacional en SITUACION.
+    await router.onFunctionCall({ name: "clasificar", call_id: "v2", arguments: JSON.stringify({ intent: "QUIEN_ERES" }) });
+    expect(engine.state).toBe("SITUACION");
+    // El validate_identity del turno 1 termina AHORA (obsoleto).
+    toolGate.resolve({ output: JSON.stringify({ valid: true }) });
+    await turn1;
+    const intents = (engine.onIntent as any).mock.calls.map((c: any[]) => c[0].name);
+    expect(intents).not.toContain("ACEPTA");  // no se reinyecto la validacion
+    expect(engine.state).toBe("SITUACION");   // turno 1 no piso el estado del turno 2
+    expect(host.enqueuePcm).not.toHaveBeenCalled(); // sin audio del seguimiento obsoleto
+    router.dispose();
+  });
+
+  it("T6: mismo call_id en evento granular y en response.done → efecto 1 vez", async () => {
+    const host = makeHost({ runTool: vi.fn(async () => ({ output: JSON.stringify({ ok: true }) })) });
+    const engine = makeEngine(() => ({ actions: [{ type: "tool", name: "register_promise", args: {} }], state: "CIERRE" }));
+    const router = createRealtimeFlowRouter(makeSession(), host, {
+      engine, repo: { getActiveBlock: vi.fn(async () => null), markUsed: vi.fn(async () => undefined) }, synthesize: vi.fn(async () => PCM)
+    });
+    await router.onFunctionCall({ name: "clasificar", call_id: "dup", arguments: JSON.stringify({ intent: "PROMESA", slots: { fecha: "el viernes", monto: 100 } }) });
+    await router.onResponseDone({ response: { id: "r1", output: [{ type: "function_call", name: "clasificar", call_id: "dup", arguments: JSON.stringify({ intent: "PROMESA", slots: { fecha: "el viernes", monto: 100 } }) }] } });
+    expect(host.runTool).toHaveBeenCalledTimes(1);       // efecto 1 vez
+    expect(host.persistToolTurn).toHaveBeenCalledTimes(1); // persistencia 1 vez
+    router.dispose();
+  });
+
+  it("T7: dos function_call sin call_id/item_id en la misma response → ambos procesados", async () => {
+    const host = makeHost();
+    const engine = makeEngine();
+    const router = createRealtimeFlowRouter(makeSession(), host, {
+      engine, repo: { getActiveBlock: vi.fn(async () => null), markUsed: vi.fn(async () => undefined) }, synthesize: vi.fn(async () => PCM)
+    });
+    await router.onResponseDone({
+      response: {
+        id: "r1",
+        output: [
+          { type: "function_call", name: "clasificar", arguments: JSON.stringify({ intent: "ACEPTA" }) },
+          { type: "function_call", name: "clasificar", arguments: JSON.stringify({ intent: "RECHAZA" }) }
+        ]
+      }
+    });
+    const intents = (engine.onIntent as any).mock.calls.map((c: any[]) => c[0].name);
+    expect(intents).toEqual(["ACEPTA", "RECHAZA"]);  // resp:r1:0 y resp:r1:1 distintos
+    expect(router.summary().intents).toBe(2);
+    router.dispose();
+  });
+
+  it("idempotencia durable: mismo tool+args reejecutado en el mismo turno no repite el efecto", async () => {
+    // Engine emite el MISMO tool durable dos veces en un solo turno (cadena):
+    // el efecto debe correr una sola vez (runToolOnce lo memoiza por turno).
+    const host = makeHost({ runTool: vi.fn(async () => ({ output: JSON.stringify({ ok: true }) })) });
+    const engine = makeEngine(() => ({
+      actions: [
+        { type: "tool", name: "escalate_human", args: { reason: "x" } },
+        { type: "tool", name: "escalate_human", args: { reason: "x" } }
+      ],
+      state: "CIERRE"
+    }));
+    const router = createRealtimeFlowRouter(makeSession(), host, {
+      engine, repo: { getActiveBlock: vi.fn(async () => null), markUsed: vi.fn(async () => undefined) }, synthesize: vi.fn(async () => PCM)
+    });
+    await router.onFunctionCall({ name: "clasificar", call_id: "e1", arguments: JSON.stringify({ intent: "ENFERMO_SIN_TRABAJO" }) });
+    expect(host.runTool).toHaveBeenCalledTimes(1);
+    router.dispose();
+  });
+});

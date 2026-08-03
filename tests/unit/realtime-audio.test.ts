@@ -14,6 +14,7 @@ import {
 import { SessionRecorder, buildWavHeader } from "../../src/modules/voice/voice-recording.js";
 import {
   SPEECH_LIKELY_WINDOW_MS,
+  classifyOpenAIError,
   gateEmissionHasSignal,
   resolveGateMode,
   speechLikelyWithin
@@ -310,5 +311,32 @@ describe("SessionRecorder (grabacion dual WAV)", () => {
     const wavPath = first.files[0];
     expect(fs.readFileSync(wavPath).length).toBe(44 + SLIN_FRAME_BYTES);
     fs.rmSync(baseDir, { recursive: true, force: true });
+  });
+});
+
+// Fase 2A: clasificacion del error del WS de OpenAI en un motivo estable, sin
+// reintroducir el timer manual (el handshakeTimeout de ws emite "timed out").
+describe("classifyOpenAIError (Fase 2A)", () => {
+  it("handshake timeout -> openai_timeout (por mensaje de ws)", () => {
+    expect(classifyOpenAIError(new Error("Opening handshake has timed out"))).toBe("openai_timeout");
+  });
+  it("ETIMEDOUT -> openai_timeout (por code)", () => {
+    expect(classifyOpenAIError(Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" }))).toBe("openai_timeout");
+  });
+  it("ECONNREFUSED -> openai_connection_refused", () => {
+    expect(classifyOpenAIError(Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }))).toBe("openai_connection_refused");
+  });
+  it("ENOTFOUND -> openai_dns_error", () => {
+    expect(classifyOpenAIError(Object.assign(new Error("getaddrinfo ENOTFOUND api.openai.com"), { code: "ENOTFOUND" }))).toBe("openai_dns_error");
+  });
+  it("EAI_AGAIN -> openai_dns_error", () => {
+    expect(classifyOpenAIError(Object.assign(new Error("getaddrinfo EAI_AGAIN"), { code: "EAI_AGAIN" }))).toBe("openai_dns_error");
+  });
+  it("error generico -> openai_error", () => {
+    expect(classifyOpenAIError(new Error("Unexpected server response: 500"))).toBe("openai_error");
+  });
+  it("tolera valores no-Error", () => {
+    expect(classifyOpenAIError(undefined)).toBe("openai_error");
+    expect(classifyOpenAIError("boom")).toBe("openai_error");
   });
 });

@@ -60,6 +60,17 @@ function writeAmiAction(socket: net.Socket, action: Record<string, string | numb
  * un fallo al escribir el Logoff (socket ya roto) no debe dejar el descriptor
  * abierto ni enmascarar el error original del llamador. Seguro de invocar varias
  * veces: si el socket ya esta destruido, no hace nada.
+ *
+ * Fase 2A (decision explicita): se mantiene `destroy()` directo tras el write del
+ * Logoff, NO un cierre elegante `end()` + timeout + destroy de respaldo.
+ * - `destroy()` GARANTIZA la liberacion inmediata del descriptor (objetivo de R-1),
+ *   tambien sobre sockets colgados/half-open donde `end()` podria no cerrar.
+ * - El Logoff PUEDE no drenarse antes del destroy; es best-effort. Asterisk trata
+ *   la desconexion TCP abrupta como un logoff normal, asi que el efecto es benigno.
+ * - Un cierre elegante exigiria timers/async en este helper sincrono y anadiria
+ *   latencia por cada socket temporal, sin beneficio real -> se descarta.
+ * Solo se usa en sockets AMI TEMPORALES (originate/redirect/getvar/healthcheck);
+ * el listener de eventos PERSISTENTE gestiona su propio cierre y no pasa por aqui.
  */
 export function closeAmiSocket(socket: net.Socket): void {
   if (socket.destroyed) return;

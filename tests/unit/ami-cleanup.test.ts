@@ -1,13 +1,14 @@
 import net from "node:net";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 // Hallazgo R-1: originateAsteriskCall (y connectAmi) deben cerrar SIEMPRE el
 // socket AMI, tambien cuando la respuesta al Originate no llega (timeout/error).
 // Antes, el Logoff+end estaban fuera de un finally: un fallo tras el connect
 // dejaba el socket abierto (fuga de descriptores). Aqui se levanta un AMI FALSO
 // local y se observa el cierre del socket cliente en ambos caminos.
-
-process.env.ASTERISK_AMI_MODE = "real"; // camino real (no mock) para ejercer el socket
+//
+// Fase 2A: la config de entorno usa vi.stubEnv + vi.unstubAllEnvs (afterAll) para
+// no filtrar variables a otros archivos (no depende de isolate:true).
 
 type FakeMode = "reply" | "reject-originate";
 
@@ -17,6 +18,7 @@ let fakeMode: FakeMode = "reply";
 let ami: typeof import("../../src/modules/asterisk/ami.client.js");
 
 beforeAll(async () => {
+  vi.stubEnv("ASTERISK_AMI_MODE", "real"); // camino real (no mock) para ejercer el socket
   server = net.createServer((socket) => {
     serverConns.push(socket);
     socket.on("error", () => undefined);
@@ -40,14 +42,15 @@ beforeAll(async () => {
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
   const port = (server.address() as net.AddressInfo).port;
-  process.env.ASTERISK_AMI_HOST = "127.0.0.1";
-  process.env.ASTERISK_AMI_PORT = String(port);
-  process.env.ASTERISK_ORIGINATE_MODE = "local";
+  vi.stubEnv("ASTERISK_AMI_HOST", "127.0.0.1");
+  vi.stubEnv("ASTERISK_AMI_PORT", String(port));
+  vi.stubEnv("ASTERISK_ORIGINATE_MODE", "local");
   ami = await import("../../src/modules/asterisk/ami.client.js");
 });
 
 afterAll(() => {
   server.close();
+  vi.unstubAllEnvs();
 });
 
 /** Espera a que el socket servidor de la ultima conexion se cierre (o falla por timeout). */

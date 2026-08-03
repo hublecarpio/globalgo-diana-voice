@@ -1,11 +1,12 @@
 import { EventEmitter } from "node:events";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// Grabacion a disco desactivada: el harness no debe escribir WAVs. Se hace en un
-// bloque hoisted para que corra ANTES de que se evalue env.ts (los imports/mocks
-// se elevan al tope del archivo, por delante de sentencias normales).
+// Grabacion a disco desactivada: el harness no debe escribir WAVs. vi.stubEnv en
+// un bloque hoisted corre ANTES de que se evalue env.ts (los imports/mocks se
+// elevan al tope), y vi.unstubAllEnvs() en afterAll RESTAURA el entorno para no
+// filtrar la variable a otros archivos (no depende de isolate:true).
 vi.hoisted(() => {
-  process.env.VOICE_RECORDING_ENABLED = "false";
+  vi.stubEnv("VOICE_RECORDING_ENABLED", "false");
 });
 
 // Hallazgos H1 / H4 / H5: idempotencia del failover y timers de despedida
@@ -51,6 +52,10 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   vi.clearAllMocks();
+});
+
+afterAll(() => {
+  vi.unstubAllEnvs();
 });
 
 describe("failover idempotente (hallazgo H1)", () => {

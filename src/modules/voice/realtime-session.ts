@@ -38,6 +38,29 @@ export function resolveGateMode(enabled: boolean, mode: GateMode): GateMode {
   return enabled ? mode : "off";
 }
 
+export type OpenAIErrorReason =
+  | "openai_timeout"
+  | "openai_connection_refused"
+  | "openai_dns_error"
+  | "openai_error";
+
+/**
+ * Fase 2A: clasifica el error del WS de OpenAI en un motivo estable para
+ * observabilidad, SIN reintroducir el timer manual (el timeout de handshake lo
+ * emite `ws` nativamente como error). Puro: mira `code` y el mensaje. Distingue
+ * como minimo timeout de error generico; ademas reconoce ECONNREFUSED y
+ * ENOTFOUND/EAI_AGAIN (DNS). El failover sigue siendo idempotente e independiente
+ * del motivo (solo alimenta el log y el seguimiento multicanal).
+ */
+export function classifyOpenAIError(error: unknown): OpenAIErrorReason {
+  const code = typeof (error as { code?: unknown })?.code === "string" ? (error as { code: string }).code : "";
+  const message = (error instanceof Error ? error.message : String(error ?? "")).toLowerCase();
+  if (code === "ETIMEDOUT" || message.includes("timed out") || message.includes("timeout")) return "openai_timeout";
+  if (code === "ECONNREFUSED" || message.includes("econnrefused")) return "openai_connection_refused";
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN" || message.includes("enotfound") || message.includes("getaddrinfo")) return "openai_dns_error";
+  return "openai_error";
+}
+
 /** True si la emision del gate trae al menos un frame con senal (no silencio sintetico). */
 export function gateEmissionHasSignal(frames: Buffer[]): boolean {
   return frames.some((frame) => !frame.every((byte) => byte === 0));
@@ -380,8 +403,11 @@ export class RealtimeCallSession {
     });
     ws.on("message", (data) => this.onMessage(data.toString()).catch((error) => this.log.error({ error }, "Realtime message failed")));
     ws.on("error", (error) => {
-      this.log.error({ error: (error as Error).message }, "Error WS OpenAI");
-      this.failover("openai_error").catch(() => undefined);
+      // Fase 2A: motivo especifico (timeout / connection_refused / dns_error /
+      // error) recuperando la observabilidad sin el timer manual eliminado en F1.
+      const reason = classifyOpenAIError(error);
+      this.log.error({ error: (error as Error).message, reason }, "Error WS OpenAI");
+      this.failover(reason).catch(() => undefined);
     });
     ws.on("close", () => {
       if (!this.closed) {

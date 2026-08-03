@@ -27,6 +27,37 @@ const MAX_ACTION_DEPTH = 4;
 const SILENCE_POLL_MS = 500;
 const SILENCE_AFTER_MS = 5_000;
 const MAX_PROCESSED_CALL_IDS = 200;
+/** Cota del cache de idempotencia de tools durables (Fase 2A): bastan las del turno vigente. */
+const MAX_DURABLE_TOOL_RUNS = 100;
+/**
+ * Fase 2A: tools con EFECTO DURABLE (crean entidades o disparan envios externos).
+ * Se ejecutan como maximo una vez por turno logico (idempotencia local) y su
+ * efecto SOBREVIVE a un barge-in; lo que se cancela es la respuesta conversacional
+ * posterior, no el efecto de negocio. validate_identity NO esta aqui: es una tool
+ * de DECISION (su unico write, el status de la llamada, es idempotente) cuyo rol
+ * es alimentar la FSM.
+ */
+const DURABLE_FLOW_TOOLS = new Set([
+  "register_promise",
+  "register_payment_claim",
+  "send_payment_link",
+  "schedule_callback",
+  "escalate_human",
+  "mark_do_not_call",
+  "update_whatsapp_phone",
+  "register_non_payment_reason",
+  "transferir_humano"
+]);
+
+/** Serializacion estable de args para la clave de idempotencia (orden de llaves fijo). */
+function stableArgsKey(args: Record<string, unknown>): string {
+  try {
+    const keys = Object.keys(args ?? {}).sort();
+    return JSON.stringify(keys.map((k) => [k, args[k]]));
+  } catch {
+    return "";
+  }
+}
 // Misma ventana que speechLikelyWithin en realtime-session.ts (duplicado minimo para
 // no importar la sesion desde el router: seria un import circular).
 const SPEECH_LIKELY_WINDOW_MS = 500;
@@ -46,7 +77,7 @@ function speechLikely(lastSignalAt: number, now: number): boolean {
  * @param source objeto del evento granular (msg) o del item de response.done.
  * @param container respuesta contenedora (msg.response) en la red de seguridad.
  */
-function classificationDedupeKey(source: any, container?: any): string | null {
+function classificationDedupeKey(source: any, container?: any, outputIndex?: number): string | null {
   const callId = typeof source?.call_id === "string" && source.call_id ? source.call_id : null;
   if (callId) return `call:${callId}`;
   const itemId =
@@ -57,7 +88,12 @@ function classificationDedupeKey(source: any, container?: any): string | null {
     (typeof source?.response_id === "string" && source.response_id ? source.response_id : null) ??
     (typeof container?.id === "string" && container.id ? container.id : null);
   if (responseId) {
-    const idx = Number.isInteger(source?.output_index) ? source.output_index : 0;
+    // Fase 2A (T7): en response.done el item no trae output_index; el llamador
+    // pasa el indice REAL del array de output para que dos function_call en la
+    // misma respuesta sin call_id/item_id no colapsen a `resp:<id>:0`.
+    const idx = Number.isInteger(source?.output_index)
+      ? source.output_index
+      : (Number.isInteger(outputIndex) ? outputIndex : 0);
     return `resp:${responseId}:${idx}`;
   }
   return null;
@@ -577,6 +613,15 @@ export type FlowActionDeps = {
    * directas (tests) → nunca aborta (comportamiento previo).
    */
   shouldAbort?: () => boolean;
+  /**
+   * Fase 2A: true si el TURNO LOGICO que originó este dispatch sigue vigente.
+   * A diferencia de shouldAbort (playback: lo invalida un barge-in), isTurnCurrent
+   * solo pasa a false cuando empieza una intervención nueva que sustituye al turno.
+   * applyFlowActions lo consulta antes de operaciones IRREVERSIBLES (requestEnd,
+   * transfer, hangup) y antes de avanzar la FSM con el resultado de una tool.
+   * Ausente en llamadas directas (tests) → nunca obsoleto (comportamiento previo).
+   */
+  isTurnCurrent?: () => boolean;
 };
 
 export function parseValidateIdentityOutput(output: string): boolean {
@@ -585,6 +630,15 @@ export function parseValidateIdentityOutput(output: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Fase 2A: true si el turno logico que origino el dispatch ya fue sustituido.
+ * Ausente isTurnCurrent (tests directos) → false (nunca obsoleto), preservando el
+ * comportamiento previo.
+ */
+function turnSuperseded(deps: FlowActionDeps): boolean {
+  return deps.isTurnCurrent ? !deps.isTurnCurrent() : false;
 }
 
 /** Ejecuta las acciones del FlowEngine. Devuelve si se emitio audio hablado. */
@@ -664,6 +718,14 @@ export async function applyFlowActions(
         break;
       }
       case "tool": {
+        // Fase 2A: CANCELABLE ANTES DE COMENZAR. Si el turno logico ya fue
+        // sustituido por una intervencion nueva, no se inicia la tool (ni durable
+        // ni de lectura): el turno nuevo la reemplaza. shouldAbort (playback) NO
+        // aplica aqui: un barge-in no debe cancelar un efecto de negocio.
+        if (turnSuperseded(deps)) {
+          deps.log.debug?.({ tool: action.name }, "flow: turno superado antes de iniciar la tool; se omite (Fase 2A)");
+          break;
+        }
         deps.metrics.toolCalls += 1;
         // Hallazgo 1a: fechas/horarios hablados se normalizan a ISO antes de la tool.
         const args = normalizeToolArgs(action.name, action.args, deps.now?.() ?? new Date(), deps.log);
@@ -685,19 +747,45 @@ export async function applyFlowActions(
           const followed = await applyFlowActions(recovery, deps, depth + 1);
           return { spoke: spoke || followed.spoke };
         }
+        // Fase 2A: el EFECTO durable ya ocurrio (no se deshace por barge-in), pero
+        // la RESPUESTA conversacional que sigue solo procede si el turno sigue
+        // vigente. Un validate_identity obsoleto NO debe avanzar la FSM del turno
+        // nuevo; un endCall obsoleto NO debe colgar/transferir.
         if (action.name === "validate_identity" && deps.onIdentityValidated) {
+          if (turnSuperseded(deps)) {
+            deps.log.debug?.({ tool: action.name }, "flow: resultado de validate_identity obsoleto; no se avanza la FSM (Fase 2A)");
+            break;
+          }
           const valid = parseValidateIdentityOutput(result.output);
           const followUp = await deps.onIdentityValidated(valid);
           const followed = await applyFlowActions(followUp, deps, depth + 1);
           spoke = spoke || followed.spoke;
         }
-        if (result.endCall) deps.requestEnd(result.endCall);
+        if (result.endCall) {
+          if (turnSuperseded(deps)) {
+            deps.log.debug?.({ tool: action.name, endCall: result.endCall }, "flow: endCall obsoleto tras la tool; no se cierra (Fase 2A)");
+            break;
+          }
+          deps.requestEnd(result.endCall);
+        }
         break;
       }
       case "hangup":
+        // Fase 2A: no colgar si el turno logico ya fue sustituido (el cliente
+        // volvio a intervenir). Punto de no retorno modelado por el guard.
+        if (turnSuperseded(deps)) {
+          deps.log.debug?.("flow: hangup de un turno superado; se omite (Fase 2A)");
+          break;
+        }
         deps.requestEnd("hangup");
         break;
       case "transfer":
+        // Fase 2A: no transferir si el turno fue sustituido antes de comprometer
+        // el bridge. Tras requestEnd (afterFarewell/endScheduled) ya es COMMITTED.
+        if (turnSuperseded(deps)) {
+          deps.log.debug?.("flow: transfer de un turno superado; se omite (Fase 2A)");
+          break;
+        }
         deps.requestEnd("transfer");
         break;
       case "none":
@@ -785,6 +873,25 @@ export class RealtimeFlowRouter {
    * evita encolar bloques obsoletos despues de que el cliente interrumpio.
    */
   private playbackEpoch = 0;
+  /**
+   * Fase 2A: GENERACION DE TURNO LOGICO, distinta de playbackEpoch. Un barge-in
+   * invalida el playback (deja de hablar) pero NO el turno logico (no deshace la
+   * operacion de negocio anterior). logicalTurn solo avanza cuando empieza una
+   * intervencion nueva que sustituye semanticamente a la anterior: una
+   * clasificacion (handleClassification) o un prompt de silencio (checkSilence).
+   * dispatch captura su valor; applyFlowActions consulta isTurnCurrent() antes de
+   * operaciones irreversibles (requestEnd/transfer/hangup) y antes de avanzar la
+   * FSM con el resultado de una tool, para que un turno viejo no pise al nuevo.
+   */
+  private logicalTurn = 0;
+  /**
+   * Fase 2A: idempotencia LOCAL de efectos durables. Clave
+   * `${logicalTurn}:${tool}:${argsEstables}` -> resultado ya ejecutado. Evita que
+   * una re-ejecucion del mismo tool durable dentro del mismo turno (p.ej. doble
+   * despacho) repita el efecto. Garantia solo intra-proceso/intra-sesion; la
+   * idempotencia cross-replica corresponde a Fase 2B (Redis/outbox).
+   */
+  private durableToolRuns = new Map<string, RealtimeToolResult>();
 
   constructor(
     private session: any,
@@ -885,7 +992,8 @@ export class RealtimeFlowRouter {
     if (this.disposed) return;
     const output = Array.isArray(msg?.response?.output) ? msg.response.output : [];
     let sawClassification = false;
-    for (const item of output) {
+    for (let outputIndex = 0; outputIndex < output.length; outputIndex += 1) {
+      const item = output[outputIndex];
       if (item?.type !== "function_call") continue;
       if (item.name !== CLASSIFIER_TOOL_NAME) {
         sawClassification = true; // ya advertida en onFunctionCall
@@ -895,8 +1003,9 @@ export class RealtimeFlowRouter {
       const callId = typeof item.call_id === "string" && item.call_id ? item.call_id : null;
       // Hallazgo H3: misma clave de dedupe que onFunctionCall. La red de seguridad
       // combina identificadores del item (call_id/id) y de la respuesta contenedora
-      // (id) para reconocer un turno ya procesado por el evento granular.
-      const dedupeKey = classificationDedupeKey(item, msg?.response);
+      // (id). Fase 2A (T7): se pasa el indice REAL del output para desambiguar dos
+      // function_call en la misma respuesta sin call_id/item_id.
+      const dedupeKey = classificationDedupeKey(item, msg?.response, outputIndex);
       if (dedupeKey && this.processedCallIds.has(dedupeKey)) {
         this.host.log.debug?.({ dedupeKey }, "flow: clasificacion duplicada descartada (onResponseDone)");
         continue;
@@ -949,6 +1058,12 @@ export class RealtimeFlowRouter {
   }
 
   private async handleClassification(args: any, callId: string | null): Promise<void> {
+    // Fase 2A: una clasificacion es una INTERVENCION NUEVA -> avanza el turno
+    // logico. Cualquier dispatch de un turno anterior aun en vuelo quedara
+    // obsoleto (isTurnCurrent()===false) y no podra colgar/transferir ni avanzar
+    // la FSM del turno nuevo. Se incrementa tras el dedupe (un duplicado nunca
+    // llega hasta aqui) y antes de engine.onIntent.
+    this.logicalTurn += 1;
     const name = normalizeIntentName(args?.intent);
     const slots: Record<string, unknown> =
       args?.slots && typeof args.slots === "object" && !Array.isArray(args.slots) ? args.slots : {};
@@ -1009,10 +1124,14 @@ export class RealtimeFlowRouter {
 
   private async dispatch(result: FlowResult): Promise<{ spoke: boolean }> {
     const vars = buildFlowVars(this.ctx, this.promiseSlots, new Date());
-    // Hallazgo H2: generacion capturada al inicio del dispatch. Si un barge-in (o
-    // dispose) la incrementa mientras se resuelve/sintetiza el audio, shouldAbort()
-    // devuelve true y applyFlowActions descarta el encolado obsoleto.
+    // Hallazgo H2: generacion de PLAYBACK capturada al inicio del dispatch. Un
+    // barge-in (o dispose) la incrementa -> shouldAbort() descarta el audio en
+    // vuelo.
     const epoch = this.playbackEpoch;
+    // Fase 2A: generacion de TURNO LOGICO capturada al inicio. Una intervencion
+    // nueva (clasificacion/silencio) la incrementa -> isTurnCurrent()===false
+    // bloquea requestEnd/transfer/hangup y el avance de FSM de este dispatch.
+    const turnId = this.logicalTurn;
     const deps: FlowActionDeps = {
       customerId: this.ctx.customerId,
       vars,
@@ -1021,7 +1140,7 @@ export class RealtimeFlowRouter {
       fallbackText: (key) => fallbackTextForKey(key, this.session, vars),
       synthesize: this.synthesize,
       enqueuePcm: (pcm) => this.host.enqueuePcm(pcm),
-      runTool: (name, args) => this.host.runTool(name, args),
+      runTool: (name, args) => this.runToolOnce(name, args, turnId),
       persistDianaText: (text) => this.host.persistDianaText(text),
       persistToolTurn: (name) => this.host.persistToolTurn(name),
       onIdentityValidated: async (valid) => {
@@ -1044,9 +1163,37 @@ export class RealtimeFlowRouter {
       requestEnd: (action) => this.host.requestEnd(action),
       metrics: this.metrics,
       log: this.host.log,
-      shouldAbort: () => this.disposed || this.playbackEpoch !== epoch
+      shouldAbort: () => this.disposed || this.playbackEpoch !== epoch,
+      isTurnCurrent: () => !this.disposed && this.logicalTurn === turnId
     };
     return applyFlowActions(result.actions, deps);
+  }
+
+  /**
+   * Fase 2A: ejecuta una tool garantizando que un EFECTO DURABLE corra como maximo
+   * una vez por turno logico. Para tools durables, memoiza el resultado por
+   * `${turnId}:${tool}:${argsEstables}`: una re-ejecucion del mismo efecto en el
+   * mismo turno devuelve el resultado cacheado sin repetir el side-effect. Las
+   * tools de lectura/decision (validate_identity) siempre se ejecutan (su write es
+   * idempotente). Garantia solo local; cross-replica -> Fase 2B (Redis/outbox).
+   */
+  private async runToolOnce(name: string, args: Record<string, unknown>, turnId: number): Promise<RealtimeToolResult> {
+    if (!DURABLE_FLOW_TOOLS.has(name)) return this.host.runTool(name, args);
+    const key = `${turnId}:${name}:${stableArgsKey(args)}`;
+    const cached = this.durableToolRuns.get(key);
+    if (cached) {
+      this.host.log.debug?.({ tool: name, turnId }, "flow: efecto durable ya ejecutado en este turno; se reusa el resultado (Fase 2A)");
+      return cached;
+    }
+    const result = await this.host.runTool(name, args);
+    // Cap FIFO: solo importan las entradas del turno vigente; las de turnos
+    // anteriores (ya superados) pueden podarse sin afectar la idempotencia.
+    if (this.durableToolRuns.size >= MAX_DURABLE_TOOL_RUNS) {
+      const oldest = this.durableToolRuns.keys().next().value;
+      if (oldest !== undefined) this.durableToolRuns.delete(oldest);
+    }
+    this.durableToolRuns.set(key, result);
+    return result;
   }
 
   /**
@@ -1094,6 +1241,9 @@ export class RealtimeFlowRouter {
     this.idleSince = null;
     if (occurrence === 2) this.stopSilenceWatch();
     try {
+      // Fase 2A: el prompt de silencio ("¿sigues ahi?") es una intervencion nueva
+      // -> avanza el turno logico, igual que una clasificacion.
+      this.logicalTurn += 1;
       const result = this.engine.onSilence(occurrence);
       void this.dispatch(result).catch((error) =>
         this.host.log.error({ error, occurrence }, "flow: fallo despachando onSilence"));
