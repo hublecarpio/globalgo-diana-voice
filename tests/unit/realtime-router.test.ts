@@ -60,6 +60,7 @@ import {
   type FlowActionDeps,
   type FlowRouterHost
 } from "../../src/modules/voice/realtime-router.js";
+import type { ToolClaim, ToolExecutionStore } from "../../src/modules/voice/tool-idempotency.js";
 
 const PCM = Buffer.from([1, 2, 3, 4]);
 
@@ -1187,6 +1188,68 @@ describe("Fase 2A — turno logico, tools y requestEnd", () => {
     });
     await router.onFunctionCall({ name: "clasificar", call_id: "e1", arguments: JSON.stringify({ intent: "ENFERMO_SIN_TRABAJO" }) });
     expect(host.runTool).toHaveBeenCalledTimes(1);
+    router.dispose();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Fase 2B-1: la DB (toolStore inyectable) es la AUTORIDAD de idempotencia de
+// efectos durables; el Map local es solo el fast-path. Aqui se inyecta un store
+// para verificar que el router lo consulta y respeta sus veredictos.
+// ---------------------------------------------------------------------------
+describe("Fase 2B-1 — idempotencia persistente (toolStore)", () => {
+  it("store 'done' -> el efecto NO corre y se reusa el resultado persistido", async () => {
+    const persisted = { output: JSON.stringify({ ok: true, source: "db" }) };
+    const toolStore: ToolExecutionStore = {
+      claim: vi.fn(async (): Promise<ToolClaim> => ({ state: "done", result: persisted })),
+      markDone: vi.fn(async () => undefined),
+      markFailed: vi.fn(async () => undefined)
+    };
+    const host = makeHost({ runTool: vi.fn(async () => ({ output: JSON.stringify({ ok: true, source: "live" }) })) });
+    const engine = makeEngine(() => ({ actions: [{ type: "tool", name: "register_promise", args: {} }], state: "CIERRE" }));
+    const router = createRealtimeFlowRouter(makeSession(), host, {
+      engine, repo: { getActiveBlock: vi.fn(async () => null), markUsed: vi.fn(async () => undefined) }, synthesize: vi.fn(async () => PCM), toolStore
+    });
+    await router.onFunctionCall({ name: "clasificar", call_id: "p1", arguments: JSON.stringify({ intent: "PROMESA", slots: { fecha: "el viernes", monto: 100 } }) });
+    expect(toolStore.claim).toHaveBeenCalledTimes(1);
+    expect(host.runTool).not.toHaveBeenCalled();   // autoridad DB: efecto no repetido
+    router.dispose();
+  });
+
+  it("store 'fresh' -> corre el efecto y persiste el resultado (markDone)", async () => {
+    const toolStore: ToolExecutionStore = {
+      claim: vi.fn(async (): Promise<ToolClaim> => ({ state: "fresh" })),
+      markDone: vi.fn(async () => undefined),
+      markFailed: vi.fn(async () => undefined)
+    };
+    const host = makeHost({ runTool: vi.fn(async () => ({ output: JSON.stringify({ ok: true }) })) });
+    const engine = makeEngine(() => ({ actions: [{ type: "tool", name: "escalate_human", args: {} }], state: "CIERRE" }));
+    const router = createRealtimeFlowRouter(makeSession(), host, {
+      engine, repo: { getActiveBlock: vi.fn(async () => null), markUsed: vi.fn(async () => undefined) }, synthesize: vi.fn(async () => PCM), toolStore
+    });
+    await router.onFunctionCall({ name: "clasificar", call_id: "e1", arguments: JSON.stringify({ intent: "ENFERMO_SIN_TRABAJO" }) });
+    expect(host.runTool).toHaveBeenCalledTimes(1);
+    expect(toolStore.markDone).toHaveBeenCalledTimes(1);
+    router.dispose();
+  });
+
+  it("las tools NO durables (validate_identity) no consultan el store", async () => {
+    const toolStore: ToolExecutionStore = {
+      claim: vi.fn(async (): Promise<ToolClaim> => ({ state: "fresh" })),
+      markDone: vi.fn(async () => undefined),
+      markFailed: vi.fn(async () => undefined)
+    };
+    const host = makeHost({ runTool: vi.fn(async () => ({ output: JSON.stringify({ valid: true }) })) });
+    const engine = makeEngine((intent) =>
+      intent.name === "FECHA_NACIMIENTO"
+        ? { actions: [{ type: "tool", name: "validate_identity", args: {} }], state: "VALIDACION" }
+        : { actions: [{ type: "none" }], state: "SITUACION" });
+    const router = createRealtimeFlowRouter(makeSession(), host, {
+      engine, repo: { getActiveBlock: vi.fn(async () => null), markUsed: vi.fn(async () => undefined) }, synthesize: vi.fn(async () => PCM), toolStore
+    });
+    await router.onFunctionCall({ name: "clasificar", call_id: "v1", arguments: JSON.stringify({ intent: "FECHA_NACIMIENTO", slots: { fecha: "doce de mayo" } }) });
+    expect(host.runTool).toHaveBeenCalledTimes(1);
+    expect(toolStore.claim).not.toHaveBeenCalled(); // validate_identity no es durable
     router.dispose();
   });
 });

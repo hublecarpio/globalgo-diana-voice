@@ -21,6 +21,12 @@ import type { RealtimeToolResult } from "./realtime-tools.js";
 // Modulos de los Agentes E y F (contratos en script.types.ts / flow.types.ts).
 import { FlowEngine, parsePromiseDate } from "./flow-engine.js";
 import { applyScriptVars, prismaScriptRepository, renderTextToPcm } from "../scripts/script.service.js";
+import {
+  buildToolIdempotencyKey,
+  defaultToolExecutionStore,
+  runWithToolIdempotency,
+  type ToolExecutionStore
+} from "./tool-idempotency.js";
 
 export const CLASSIFIER_TOOL_NAME = "clasificar";
 const MAX_ACTION_DEPTH = 4;
@@ -829,6 +835,8 @@ export type RouterOverrides = {
   engine?: FlowEngineApi;
   repo?: RouterScriptRepo;
   synthesize?: (text: string) => Promise<Buffer | null>;
+  /** Fase 2B-1: store de idempotencia persistente (inyectable en tests). */
+  toolStore?: ToolExecutionStore;
 };
 
 /**
@@ -892,6 +900,13 @@ export class RealtimeFlowRouter {
    * idempotencia cross-replica corresponde a Fase 2B (Redis/outbox).
    */
   private durableToolRuns = new Map<string, RealtimeToolResult>();
+  /**
+   * Fase 2B-1: autoridad DB-first de idempotencia de efectos durables. El Map
+   * local de arriba es el fast-path intra-proceso; este store (Prisma por
+   * defecto, inyectable en tests) es la autoridad persistente que sobrevive a
+   * reintentos/replays. Degrada a best-effort si la DB no esta.
+   */
+  private readonly toolStore: ToolExecutionStore;
 
   constructor(
     private session: any,
@@ -902,6 +917,7 @@ export class RealtimeFlowRouter {
     this.engine = overrides?.engine ?? new FlowEngine(this.ctx);
     this.repo = overrides?.repo ?? (prismaScriptRepository as RouterScriptRepo);
     this.synthesize = overrides?.synthesize ?? defaultSynthesize(host.log);
+    this.toolStore = overrides?.toolStore ?? defaultToolExecutionStore;
   }
 
   /** Al adjuntar la llamada: el opener pre-renderizado suena de inmediato. */
@@ -1170,29 +1186,38 @@ export class RealtimeFlowRouter {
   }
 
   /**
-   * Fase 2A: ejecuta una tool garantizando que un EFECTO DURABLE corra como maximo
-   * una vez por turno logico. Para tools durables, memoiza el resultado por
-   * `${turnId}:${tool}:${argsEstables}`: una re-ejecucion del mismo efecto en el
-   * mismo turno devuelve el resultado cacheado sin repetir el side-effect. Las
-   * tools de lectura/decision (validate_identity) siempre se ejecutan (su write es
-   * idempotente). Garantia solo local; cross-replica -> Fase 2B (Redis/outbox).
+   * Fase 2A + 2B-1: ejecuta una tool DURABLE a lo sumo una vez.
+   * Capa 1 (fast-path, Fase 2A): Map local por `${turnId}:${tool}:${argsEstables}`
+   * evita el doble efecto dentro del proceso.
+   * Capa 2 (autoridad, Fase 2B-1): runWithToolIdempotency contra la DB
+   * (tool_executions.idempotency_key unica) es la autoridad "effectively once"
+   * que sobrevive a reintentos/replays; degrada a best-effort si la DB no esta.
+   * Las tools de lectura/decision (validate_identity) no pasan por ninguna capa
+   * (su write es idempotente).
    */
   private async runToolOnce(name: string, args: Record<string, unknown>, turnId: number): Promise<RealtimeToolResult> {
     if (!DURABLE_FLOW_TOOLS.has(name)) return this.host.runTool(name, args);
-    const key = `${turnId}:${name}:${stableArgsKey(args)}`;
-    const cached = this.durableToolRuns.get(key);
+    const stableArgs = stableArgsKey(args);
+    const localKey = `${turnId}:${name}:${stableArgs}`;
+    const cached = this.durableToolRuns.get(localKey);
     if (cached) {
-      this.host.log.debug?.({ tool: name, turnId }, "flow: efecto durable ya ejecutado en este turno; se reusa el resultado (Fase 2A)");
+      this.host.log.debug?.({ tool: name, turnId }, "flow: efecto durable ya ejecutado en este turno (fast-path local); se reusa el resultado");
       return cached;
     }
-    const result = await this.host.runTool(name, args);
+    const idempotencyKey = buildToolIdempotencyKey(name, this.session?.id ?? null, turnId, stableArgs);
+    const { result } = await runWithToolIdempotency(
+      this.toolStore,
+      idempotencyKey,
+      { toolName: name, sessionId: this.session?.id ?? null },
+      () => this.host.runTool(name, args)
+    );
     // Cap FIFO: solo importan las entradas del turno vigente; las de turnos
     // anteriores (ya superados) pueden podarse sin afectar la idempotencia.
     if (this.durableToolRuns.size >= MAX_DURABLE_TOOL_RUNS) {
       const oldest = this.durableToolRuns.keys().next().value;
       if (oldest !== undefined) this.durableToolRuns.delete(oldest);
     }
-    this.durableToolRuns.set(key, result);
+    this.durableToolRuns.set(localKey, result);
     return result;
   }
 
