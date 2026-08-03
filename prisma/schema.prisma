@@ -449,7 +449,13 @@ model OutboxEvent {
   // las filas historicas sin dedupeKey siguen validas.
   dedupeKey         String? @unique @map("dedupe_key")
   externalMessageId String? @map("external_message_id")
+  // Fase 2B-3: soporte del drainer distribuido. `processingStartedAt` permite
+  // reclamar PROCESSING huerfanos (crash del dueno) con seguridad porque la
+  // reconciliacion va primero. `lastError` para observabilidad/dead-letter.
+  processingStartedAt DateTime? @map("processing_started_at")
+  lastError           String?   @map("last_error")
 
+  @@index([eventType, status, nextRetryAt])
   @@map("outbox_events")
 }
 

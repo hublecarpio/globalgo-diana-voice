@@ -98,4 +98,32 @@ export class TwilioSmsAdapter {
   }
 }
 
-export const smsAdapter = env.SMS_MODE === "twilio" ? new TwilioSmsAdapter() : new MockSmsAdapter();
+// Fase 2B-3: adapter del gateway SIM7600 (proveedor principal operativo). Envio
+// asincrono: el gateway devuelve `id` y `status:"queued"`; guardamos el id como
+// providerMessageId para reconciliar por GET /sms/:id. Sin idempotencia propia.
+export class Sim7600Adapter {
+  async send(input: SendSmsInput) {
+    const { sim7600Send } = await import("./sim7600.adapter.js");
+    const result = await sim7600Send({ to: normalizeSmsPhone(input.phoneTo), text: renderSmsText(input) });
+    await writeSystemLog({
+      level: "info",
+      service: "sms",
+      traceId: input.traceId,
+      action: "SMS_SENT_SIM7600",
+      message: `SMS encolado en el gateway SIM7600 (template ${input.templateName})`,
+      customerId: input.customerId,
+      callId: input.callId,
+      context: {
+        providerMessageId: result.externalMessageId,
+        providerStatus: result.status,
+        templateName: input.templateName
+      }
+    });
+    return { providerMessageId: result.externalMessageId, status: result.status, mode: "sim7600", delivered: false };
+  }
+}
+
+export const smsAdapter =
+  env.SMS_MODE === "sim7600" ? new Sim7600Adapter()
+  : env.SMS_MODE === "twilio" ? new TwilioSmsAdapter()
+  : new MockSmsAdapter();

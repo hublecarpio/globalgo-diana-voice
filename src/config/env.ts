@@ -139,11 +139,17 @@ const envSchema = z.object({
   N8N_PORTFOLIO_URL: z.string().url().optional(),
   N8N_PORTFOLIO_TIMEOUT_MS: z.coerce.number().int().positive().default(15000),
   N8N_PORTFOLIO_CACHE_TTL_MS: z.coerce.number().int().positive().default(300000),
-  SMS_MODE: z.enum(["mock", "twilio"]).default("mock"),
+  SMS_MODE: z.enum(["mock", "twilio", "sim7600"]).default("mock"),
   TWILIO_ACCOUNT_SID: z.string().optional(),
   TWILIO_AUTH_TOKEN: z.string().optional(),
   TWILIO_MESSAGING_SERVICE_SID: z.string().optional(),
   TWILIO_FROM_NUMBER: z.string().optional(),
+  // Fase 2B-3: gateway SMS propio SIM7600 (proveedor principal operativo). URL y
+  // key SOLO desde .env; nunca en codigo. El gateway NO tiene idempotencia: se
+  // guarda su `id` como externalMessageId y se reconcilia por GET /sms/:id.
+  SIM7600_BASE_URL: z.string().optional(),
+  SIM7600_API_KEY: z.string().optional(),
+  SIM7600_TIMEOUT_MS: z.coerce.number().int().positive().default(15_000),
   WHATSAPP_MODE: z.enum(["mock", "cloud"]).default("mock"),
   WHATSAPP_CLOUD_TOKEN: z.string().optional(),
   WHATSAPP_CLOUD_PHONE_NUMBER_ID: z.string().optional(),
@@ -158,6 +164,17 @@ const envSchema = z.object({
   LOCK_TTL_WHATSAPP_MS: z.coerce.number().int().positive().default(20_000),
   LOCK_TTL_SMS_MS: z.coerce.number().int().positive().default(20_000),
   LOCK_TTL_FOLLOWUP_MS: z.coerce.number().int().positive().default(30_000),
+  // Fase 2B-3: drainer del outbox (consumidor de intenciones diferidas). OFF por
+  // defecto; se activa en produccion. batch/backoff/max-intentos configurables.
+  OUTBOX_DRAINER_ENABLED: envBoolean.default(false),
+  OUTBOX_DRAINER_INTERVAL_MS: z.coerce.number().int().positive().default(10_000),
+  OUTBOX_DRAINER_BATCH: z.coerce.number().int().positive().default(10),
+  OUTBOX_MAX_ATTEMPTS: z.coerce.number().int().positive().default(6),
+  OUTBOX_BACKOFF_BASE_MS: z.coerce.number().int().positive().default(15_000),
+  OUTBOX_BACKOFF_MAX_MS: z.coerce.number().int().positive().default(3_600_000),
+  // Un PROCESSING de outbox mas viejo que esto se considera huerfano (crash del
+  // dueno) y es reclamable. Solo seguro porque la reconciliacion va primero.
+  OUTBOX_PROCESSING_STALE_MS: z.coerce.number().int().positive().default(120_000),
   STORAGE_DRIVER: z.enum(["local", "s3", "azure"]).default("local"),
   STORAGE_LOCAL_DIR: z.string().default("storage"),
   CORS_ORIGIN: z.string().default("http://localhost:5173")

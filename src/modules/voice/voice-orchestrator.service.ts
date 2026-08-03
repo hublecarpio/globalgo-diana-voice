@@ -7,6 +7,8 @@ import { chatwootAdapter } from "../chatwoot/chatwoot.adapter.js";
 import { getStageStrategy } from "../conversation/stage.strategy.js";
 import { smsAdapter } from "../sms/sms.adapter.js";
 import { whatsappAdapter } from "../whatsapp/whatsapp.adapter.js";
+import { runExternalEffect } from "./external-effect.js";
+import { DEFERRED_EVENT_SMS, DEFERRED_EVENT_WHATSAPP } from "../outbox/deferred-handlers.js";
 import { WhatsappTemplate } from "../../shared/domain/enums.js";
 import { normalizeOutboundPhoneNumber, originateAsteriskCall } from "../asterisk/ami.client.js";
 import { pickCallerId } from "../asterisk/caller-id.js";
@@ -651,6 +653,54 @@ export async function runFailedOutboundFollowUp(input: {
   const voiceMessage = `Hola ${session.customer.fullName.split(" ")[0]}, soy DIANA de Global Go. Intentamos comunicarnos contigo por tus cuotas pendientes. Puedes responder este mensaje o escribirnos por WhatsApp para coordinar tu pago.`;
   const now = new Date();
 
+  // Fase 2B-3: los envios externos del follow-up pasan por runExternalEffect. Con
+  // enforcement OFF (default) es passthrough (misma conducta actual). Con
+  // enforcement ON: Redis vivo -> lock + envio; Redis caido -> intencion durable
+  // (el drainer la entrega). Se preserva el contrato de retorno (fila del adapter)
+  // via captura; si se difiere/omite, se refleja el estado.
+  // Capturas locales: dentro de las closures TS no re-narrowa session.customer.
+  const followUpCustomerId = session.customer.id;
+  const followUpPhonePrimary = session.customer.phonePrimary;
+  const waTemplatePayload = {
+    voiceMessage,
+    reason: input.reason,
+    originalPhoneNumber: input.originalPhoneNumber,
+    dialNumber: input.dialNumber,
+    source: "asterisk-failed-call"
+  };
+  const sendWhatsappFollowUp = async () => {
+    let row: any = null;
+    const outcome = await runExternalEffect({
+      policy: "FAIL_CLOSED",
+      lockKey: `send:wa:fu:${session.id}`,
+      ttlMs: env.LOCK_TTL_FOLLOWUP_MS,
+      dedupeKey: `fu-wa:${session.id}`,
+      deferEventType: DEFERRED_EVENT_WHATSAPP,
+      deferPayload: { customerId: followUpCustomerId, callId: session.callId ?? undefined, phoneTo, templateName: "LLAMADA_CORTADA", templatePayload: waTemplatePayload },
+      dispatch: async () => {
+        row = await whatsappAdapter.send({ customerId: followUpCustomerId, callId: session.callId ?? undefined, phoneTo, templateName: "LLAMADA_CORTADA", payload: waTemplatePayload });
+        return { externalMessageId: (row as any)?.providerMessageId ?? (row as any)?.id ?? null };
+      }
+    });
+    return outcome.suppressed ? { status: outcome.status, deferred: true } : row;
+  };
+  const sendSmsFollowUp = async () => {
+    let row: any = null;
+    const outcome = await runExternalEffect({
+      policy: "FAIL_CLOSED",
+      lockKey: `send:sms:fu:${session.id}`,
+      ttlMs: env.LOCK_TTL_FOLLOWUP_MS,
+      dedupeKey: `fu-sms:${session.id}`,
+      deferEventType: DEFERRED_EVENT_SMS,
+      deferPayload: { to: followUpPhonePrimary, text: voiceMessage },
+      dispatch: async () => {
+        row = await smsAdapter.send({ customerId: followUpCustomerId, callId: session.callId ?? undefined, phoneTo: followUpPhonePrimary, templateName: "LLAMADA_CORTADA", payload: { text: voiceMessage, reason: input.reason, source: "asterisk-failed-call" }, traceId });
+        return { externalMessageId: (row as any)?.providerMessageId ?? null };
+      }
+    });
+    return outcome.suppressed ? { status: outcome.status, deferred: true } : row;
+  };
+
   const [call, customer, whatsapp, sms, outbox] = await Promise.all([
     session.callId
       ? prisma.call.update({
@@ -678,27 +728,8 @@ export async function runFailedOutboundFollowUp(input: {
       where: { id: session.customer.id },
       data: { lastCallAt: now, contactStatus: "NO_CONTESTA", nextAction: "REINTENTAR_LLAMADA" }
     }),
-    whatsappAdapter.send({
-      customerId: session.customer.id,
-      callId: session.callId ?? undefined,
-      phoneTo,
-      templateName: "LLAMADA_CORTADA",
-      payload: {
-        voiceMessage,
-        reason: input.reason,
-        originalPhoneNumber: input.originalPhoneNumber,
-        dialNumber: input.dialNumber,
-        source: "asterisk-failed-call"
-      }
-    }),
-    smsAdapter.send({
-      customerId: session.customer.id,
-      callId: session.callId ?? undefined,
-      phoneTo: session.customer.phonePrimary,
-      templateName: "LLAMADA_CORTADA",
-      payload: { text: voiceMessage, reason: input.reason, source: "asterisk-failed-call" },
-      traceId
-    }),
+    sendWhatsappFollowUp(),
+    sendSmsFollowUp(),
     prisma.outboxEvent.create({
       data: {
         eventType: "FAILED_CALL_FOLLOW_UP",
@@ -752,8 +783,8 @@ export async function runFailedOutboundFollowUp(input: {
         originalPhoneNumber: input.originalPhoneNumber,
         dialNumber: input.dialNumber,
         voiceMessage,
-        whatsappId: whatsapp.id,
-        smsProviderMessageId: sms.providerMessageId,
+        whatsappId: (whatsapp as any)?.id ?? null,
+        smsProviderMessageId: (sms as any)?.providerMessageId ?? null,
         chatwoot,
         outboxId: outbox.id
       }
