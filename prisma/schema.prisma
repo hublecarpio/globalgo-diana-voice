@@ -441,6 +441,14 @@ model OutboxEvent {
   nextRetryAt DateTime? @map("next_retry_at")
   createdAt   DateTime  @default(now()) @map("created_at")
   processedAt DateTime? @map("processed_at")
+  // Fase 2B-2 (Opcion B): intencion durable e idempotente de un efecto externo
+  // fail-closed. `dedupeKey` unico -> createDeferredEffect es idempotente (un
+  // doble-defer no duplica la intencion). `externalMessageId` guarda el id del
+  // proveedor (wamid de Meta / id del gateway SIM7600) cuando exista, para la
+  // reconciliacion de estados UNKNOWN en 2B-3. NULLs son distintos en Postgres:
+  // las filas historicas sin dedupeKey siguen validas.
+  dedupeKey         String? @unique @map("dedupe_key")
+  externalMessageId String? @map("external_message_id")
 
   @@map("outbox_events")
 }

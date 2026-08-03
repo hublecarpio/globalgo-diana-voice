@@ -148,6 +148,16 @@ const envSchema = z.object({
   WHATSAPP_CLOUD_TOKEN: z.string().optional(),
   WHATSAPP_CLOUD_PHONE_NUMBER_ID: z.string().optional(),
   WHATSAPP_CLOUD_API_VERSION: z.string().default("v20.0"),
+  // Fase 2B-2: enforcement de locks distribuidos + politica fail-closed sobre
+  // efectos externos. OFF por defecto -> runExternalEffect es passthrough (misma
+  // conducta single-replica de hoy). ON en produccion multi-replica con Redis.
+  DISTRIBUTED_EXTERNAL_LOCKS_ENABLED: envBoolean.default(false),
+  // TTL (ms) de los locks por tipo de operacion. Configurables (no hardcode);
+  // ajustables con metricas. La renovacion solo aplica donde la op puede superarlos.
+  LOCK_TTL_DB_MS: z.coerce.number().int().positive().default(5_000),
+  LOCK_TTL_WHATSAPP_MS: z.coerce.number().int().positive().default(20_000),
+  LOCK_TTL_SMS_MS: z.coerce.number().int().positive().default(20_000),
+  LOCK_TTL_FOLLOWUP_MS: z.coerce.number().int().positive().default(30_000),
   STORAGE_DRIVER: z.enum(["local", "s3", "azure"]).default("local"),
   STORAGE_LOCAL_DIR: z.string().default("storage"),
   CORS_ORIGIN: z.string().default("http://localhost:5173")
