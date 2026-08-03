@@ -54,6 +54,29 @@ function writeAmiAction(socket: net.Socket, action: Record<string, string | numb
   socket.write(`${lines.join("\r\n")}\r\n\r\n`);
 }
 
+/**
+ * Cierre idempotente y a prueba de fallos de un socket AMI (hallazgo R-1).
+ * Intenta un Logoff limpio y SIEMPRE destruye el socket, sin propagar errores:
+ * un fallo al escribir el Logoff (socket ya roto) no debe dejar el descriptor
+ * abierto ni enmascarar el error original del llamador. Seguro de invocar varias
+ * veces: si el socket ya esta destruido, no hace nada.
+ */
+export function closeAmiSocket(socket: net.Socket): void {
+  if (socket.destroyed) return;
+  try {
+    if (socket.writable) {
+      writeAmiAction(socket, { Action: "Logoff", ActionID: `logoff-${randomUUID()}` });
+    }
+  } catch {
+    // socket ya inservible: se ignora y se destruye igual abajo.
+  }
+  try {
+    socket.destroy();
+  } catch {
+    // destroy nunca deberia lanzar; blindaje defensivo.
+  }
+}
+
 function readAmiResponse(socket: net.Socket, timeoutMs = 8_000) {
   return new Promise<AmiResponse>((resolve, reject) => {
     let buffer = "";
@@ -114,7 +137,16 @@ async function connectAmi(timeoutMs = 5_000, events: "on" | "off" = "off") {
     Events: events,
     ActionID: `login-${randomUUID()}`
   });
-  const login = await readAmiResponse(socket);
+  // Hallazgo R-1: si readAmiResponse rechaza (timeout / error de socket), el
+  // socket ya conectado quedaba abierto. El try/catch garantiza que cualquier
+  // fallo del login destruya el socket antes de propagar.
+  let login: AmiResponse;
+  try {
+    login = await readAmiResponse(socket);
+  } catch (error) {
+    socket.destroy();
+    throw error;
+  }
   if (login.response?.toLowerCase() !== "success") {
     socket.destroy();
     throw new Error(login.message || "Login AMI rechazado");
@@ -147,8 +179,7 @@ export async function checkAsteriskAmiStatus() {
   }
   try {
     const socket = await connectAmi(2_000);
-    writeAmiAction(socket, { Action: "Logoff", ActionID: `logoff-${randomUUID()}` });
-    socket.end();
+    closeAmiSocket(socket);
     return {
       ok: true,
       mode: "real",
@@ -169,50 +200,55 @@ export async function checkAsteriskAmiStatus() {
 
 export async function originateAsteriskCall(input: OriginateInput) {
   const socket = await connectAmi();
-  const actionId = `originate-${randomUUID()}`;
-  const dialNumber = normalizeOutboundPhoneNumber(input.phoneNumber);
-  const originateChannel = buildOriginateChannel(dialNumber);
-  const callerIdNumber = (input.callerId ?? env.ASTERISK_CALLER_ID).replace(/[^\d+]/g, "") || env.ASTERISK_CALLER_ID;
-  const callerId = `"${callerIdNumber}" <${callerIdNumber}>`;
-  // Doble guion bajo = variable HEREDABLE: el canal real del cliente (el PJSIP
-  // que marca [diana-local]) tambien porta DIANA_SESSION_ID, para poder
-  // redirigir ESE canal (no la pata Local) al transferir al operador.
-  const variables = [
-    input.customerId ? `DIANA_CUSTOMER_ID=${input.customerId}` : undefined,
-    input.callId ? `DIANA_CALL_ID=${input.callId}` : undefined,
-    `__DIANA_SESSION_ID=${input.sessionId}`,
-    `DIANA_DIAL_NUMBER=${dialNumber}`,
-    `DIANA_ORIGINAL_NUMBER=${input.phoneNumber}`
-  ].filter(Boolean).join(",");
+  // Hallazgo R-1: todo el uso del socket va en try/finally. Antes, si
+  // readAmiResponse (Originate) rechazaba por timeout, el Logoff+end no se
+  // ejecutaban y el socket quedaba abierto. closeAmiSocket cierra siempre.
+  try {
+    const actionId = `originate-${randomUUID()}`;
+    const dialNumber = normalizeOutboundPhoneNumber(input.phoneNumber);
+    const originateChannel = buildOriginateChannel(dialNumber);
+    const callerIdNumber = (input.callerId ?? env.ASTERISK_CALLER_ID).replace(/[^\d+]/g, "") || env.ASTERISK_CALLER_ID;
+    const callerId = `"${callerIdNumber}" <${callerIdNumber}>`;
+    // Doble guion bajo = variable HEREDABLE: el canal real del cliente (el PJSIP
+    // que marca [diana-local]) tambien porta DIANA_SESSION_ID, para poder
+    // redirigir ESE canal (no la pata Local) al transferir al operador.
+    const variables = [
+      input.customerId ? `DIANA_CUSTOMER_ID=${input.customerId}` : undefined,
+      input.callId ? `DIANA_CALL_ID=${input.callId}` : undefined,
+      `__DIANA_SESSION_ID=${input.sessionId}`,
+      `DIANA_DIAL_NUMBER=${dialNumber}`,
+      `DIANA_ORIGINAL_NUMBER=${input.phoneNumber}`
+    ].filter(Boolean).join(",");
 
-  writeAmiAction(socket, {
-    Action: "Originate",
-    ActionID: actionId,
-    Channel: originateChannel,
-    Application: "AudioSocket",
-    Data: `${input.sessionId},${env.ASTERISK_AUDIOSOCKET_TARGET}`,
-    CallerID: callerId,
-    Timeout: input.timeoutMs ?? 45_000,
-    Async: "false",
-    Variable: variables
-  });
-  const originate = await readAmiResponse(socket, (input.timeoutMs ?? 45_000) + 10_000);
-  writeAmiAction(socket, { Action: "Logoff", ActionID: `logoff-${randomUUID()}` });
-  socket.end();
-  if (!["success", "follows"].includes(originate.response?.toLowerCase() ?? "")) {
-    throw new Error(`${originate.message || "Asterisk no acepto Originate"} para ${dialNumber} via ${env.ASTERISK_TRUNK_ENDPOINT}`);
+    writeAmiAction(socket, {
+      Action: "Originate",
+      ActionID: actionId,
+      Channel: originateChannel,
+      Application: "AudioSocket",
+      Data: `${input.sessionId},${env.ASTERISK_AUDIOSOCKET_TARGET}`,
+      CallerID: callerId,
+      Timeout: input.timeoutMs ?? 45_000,
+      Async: "false",
+      Variable: variables
+    });
+    const originate = await readAmiResponse(socket, (input.timeoutMs ?? 45_000) + 10_000);
+    if (!["success", "follows"].includes(originate.response?.toLowerCase() ?? "")) {
+      throw new Error(`${originate.message || "Asterisk no acepto Originate"} para ${dialNumber} via ${env.ASTERISK_TRUNK_ENDPOINT}`);
+    }
+    return {
+      actionId,
+      response: originate.response,
+      message: originate.message ?? "Originate enviado a Asterisk",
+      originalPhoneNumber: input.phoneNumber,
+      dialNumber,
+      channel: originateChannel,
+      trunkChannel: `PJSIP/${dialNumber}@${env.ASTERISK_TRUNK_ENDPOINT}`,
+      originateMode: env.ASTERISK_ORIGINATE_MODE,
+      audioSocketTarget: env.ASTERISK_AUDIOSOCKET_TARGET
+    };
+  } finally {
+    closeAmiSocket(socket);
   }
-  return {
-    actionId,
-    response: originate.response,
-    message: originate.message ?? "Originate enviado a Asterisk",
-    originalPhoneNumber: input.phoneNumber,
-    dialNumber,
-    channel: originateChannel,
-    trunkChannel: `PJSIP/${dialNumber}@${env.ASTERISK_TRUNK_ENDPOINT}`,
-    originateMode: env.ASTERISK_ORIGINATE_MODE,
-    audioSocketTarget: env.ASTERISK_AUDIOSOCKET_TARGET
-  };
 }
 
 function readAmiEventList(socket: net.Socket, completeEvent: string, timeoutMs = 8_000) {
@@ -288,8 +324,9 @@ export async function findChannelForSession(sessionId: string): Promise<string |
     // colgaria. Fallback al primero (modo direct, sin Local).
     return matches.find((name) => !/^Local\//i.test(name)) ?? matches[0];
   } finally {
-    writeAmiAction(socket, { Action: "Logoff", ActionID: `logoff-${randomUUID()}` });
-    socket.end();
+    // Hallazgo R-1: si writeAmiAction(Logoff) fallara con el socket roto, el
+    // socket.end() previo no corria. closeAmiSocket destruye siempre.
+    closeAmiSocket(socket);
   }
 }
 
@@ -333,8 +370,8 @@ async function redirectChannel(
     const ok = response.response?.toLowerCase() === "success";
     return { ok, channel, message: response.message ?? (ok ? `Canal redirigido a [${route.context}]` : "Redirect rechazado") };
   } finally {
-    writeAmiAction(socket, { Action: "Logoff", ActionID: `logoff-${randomUUID()}` });
-    socket.end();
+    // Hallazgo R-1: cierre garantizado aunque el Logoff falle con el socket roto.
+    closeAmiSocket(socket);
   }
 }
 

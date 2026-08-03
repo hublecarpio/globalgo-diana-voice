@@ -383,6 +383,44 @@ describe("applyFlowActions", () => {
     expect(parseValidateIdentityOutput(JSON.stringify({ valid: false }))).toBe(false);
     expect(parseValidateIdentityOutput("no-json")).toBe(false);
   });
+
+  // Hallazgo H2: barge-in real. Si shouldAbort() pasa a true mientras se resolvia
+  // o sintetizaba el audio, applyFlowActions NO debe encolarlo (era audio obsoleto
+  // tras el flush del player).
+  it("hallazgo H2: play no encola el bloque si shouldAbort() es true tras resolver", async () => {
+    const deps = makeDeps({ getActiveBlock: repoHit("bloque", 2), shouldAbort: () => true });
+    const { spoke } = await applyFlowActions([{ type: "play", key: "t2.opener" }], deps);
+    expect(deps.enqueuePcm).not.toHaveBeenCalled();
+    expect(spoke).toBe(false);
+    expect(deps.metrics.blocksPlayed).toBe(0);
+  });
+
+  it("hallazgo H2: fallback sintetizado no se encola si shouldAbort() es true", async () => {
+    const deps = makeDeps({
+      getActiveBlock: vi.fn(async () => null),
+      fallbackText: vi.fn(() => "texto contingencia"),
+      synthesize: vi.fn(async () => PCM),
+      shouldAbort: () => true
+    });
+    const { spoke } = await applyFlowActions([{ type: "play", key: "g.sigues_ahi" }], deps);
+    expect(deps.enqueuePcm).not.toHaveBeenCalled();
+    expect(spoke).toBe(false);
+  });
+
+  it("hallazgo H2: speakText no encola si shouldAbort() es true", async () => {
+    const deps = makeDeps({ synthesize: vi.fn(async () => PCM), shouldAbort: () => true });
+    const { spoke } = await applyFlowActions([{ type: "speakText", text: "una frase" }], deps);
+    expect(deps.enqueuePcm).not.toHaveBeenCalled();
+    expect(spoke).toBe(false);
+  });
+
+  it("hallazgo H2: sin shouldAbort (default, sin barge-in) el audio se encola normalmente", async () => {
+    const deps = makeDeps({ getActiveBlock: repoHit("bloque", 2) });
+    const { spoke } = await applyFlowActions([{ type: "play", key: "t2.opener" }], deps);
+    expect(deps.enqueuePcm).toHaveBeenCalledWith(PCM);
+    expect(spoke).toBe(true);
+    expect(deps.metrics.blocksPlayed).toBe(1);
+  });
 });
 
 describe("RealtimeFlowRouter", () => {
@@ -621,6 +659,91 @@ describe("RealtimeFlowRouter", () => {
     await router.onCallStart();
     await router.onResponseDone({ response: { output: [{ type: "message", content: [] }] } });
     expect(router.summary().unclassified).toBe(1);
+    router.dispose();
+  });
+
+  it("hallazgo H2: barge-in durante la resolucion del bloque descarta el audio obsoleto", async () => {
+    // getActiveBlock queda pendiente para simular resolucion asincrona lenta.
+    let resolveBlock!: (v: any) => void;
+    const blockPromise = new Promise<any>((resolve) => { resolveBlock = resolve; });
+    const host = makeHost({ playbackBusy: vi.fn(() => true) });
+    const engine = makeEngine(() => ({ actions: [{ type: "play", key: "t2.opener" }], state: "SITUACION" }));
+    const router = createRealtimeFlowRouter(makeSession(), host, {
+      engine,
+      repo: { getActiveBlock: vi.fn(() => blockPromise), markUsed: vi.fn(async () => undefined) },
+      synthesize: vi.fn(async () => PCM)
+    });
+    // Dispatch en vuelo: la clasificacion dispara play, que espera getActiveBlock.
+    const inflight = router.onFunctionCall({ name: "clasificar", call_id: "bi1", arguments: JSON.stringify({ intent: "ACEPTA" }) });
+    // El cliente interrumpe mientras el bloque aun se resuelve -> flush + epoch++.
+    router.onSpeechStarted();
+    expect(host.flushPlayback).toHaveBeenCalledTimes(1);
+    // El bloque termina de resolver: su audio ya es obsoleto y NO debe encolarse.
+    resolveBlock({ block: { variant: 1, text: "hola" }, pcm: PCM });
+    await inflight;
+    expect(host.enqueuePcm).not.toHaveBeenCalled();
+    expect(router.summary().blocksPlayed).toBe(0);
+    router.dispose();
+  });
+
+  it("hallazgo H2: sin barge-in la misma resolucion asincrona SI encola", async () => {
+    let resolveBlock!: (v: any) => void;
+    const blockPromise = new Promise<any>((resolve) => { resolveBlock = resolve; });
+    const host = makeHost();
+    const engine = makeEngine(() => ({ actions: [{ type: "play", key: "t2.opener" }], state: "SITUACION" }));
+    const router = createRealtimeFlowRouter(makeSession(), host, {
+      engine,
+      repo: { getActiveBlock: vi.fn(() => blockPromise), markUsed: vi.fn(async () => undefined) },
+      synthesize: vi.fn(async () => PCM)
+    });
+    const inflight = router.onFunctionCall({ name: "clasificar", call_id: "ok1", arguments: JSON.stringify({ intent: "ACEPTA" }) });
+    resolveBlock({ block: { variant: 1, text: "hola" }, pcm: PCM });
+    await inflight;
+    expect(host.enqueuePcm).toHaveBeenCalledWith(PCM);
+    expect(router.summary().blocksPlayed).toBe(1);
+    router.dispose();
+  });
+
+  it("hallazgo H3: dedupe sin call_id usa item_id y evita doble clasificacion", async () => {
+    const host = makeHost();
+    const engine = makeEngine();
+    const router = createRealtimeFlowRouter(makeSession(), host, {
+      engine,
+      repo: { getActiveBlock: vi.fn(async () => null), markUsed: vi.fn(async () => undefined) },
+      synthesize: vi.fn(async () => PCM)
+    });
+    // Evento granular SIN call_id pero con item_id.
+    await router.onFunctionCall({ name: "clasificar", item_id: "item-9", arguments: JSON.stringify({ intent: "ACEPTA" }) });
+    // Red de seguridad: el MISMO item (id=item-9) llega en response.done. Sin la
+    // clave de dedupe por item_id se reclasificaria; ahora se descarta.
+    await router.onResponseDone({
+      response: {
+        id: "resp-9",
+        output: [{ type: "function_call", name: "clasificar", id: "item-9", arguments: JSON.stringify({ intent: "ACEPTA" }) }]
+      }
+    });
+    const intents = (engine.onIntent as any).mock.calls.map((c: any[]) => c[0].name);
+    expect(intents).toEqual(["ACEPTA"]);
+    expect(router.summary().intents).toBe(1);
+    router.dispose();
+  });
+
+  it("hallazgo H3: dedupe cae a response_id:output_index cuando faltan call_id e item_id", async () => {
+    const host = makeHost();
+    const engine = makeEngine();
+    const router = createRealtimeFlowRouter(makeSession(), host, {
+      engine,
+      repo: { getActiveBlock: vi.fn(async () => null), markUsed: vi.fn(async () => undefined) },
+      synthesize: vi.fn(async () => PCM)
+    });
+    await router.onFunctionCall({ name: "clasificar", response_id: "resp-7", output_index: 0, arguments: JSON.stringify({ intent: "RECHAZA" }) });
+    await router.onResponseDone({
+      response: {
+        id: "resp-7",
+        output: [{ type: "function_call", name: "clasificar", arguments: JSON.stringify({ intent: "RECHAZA" }) }]
+      }
+    });
+    expect(router.summary().intents).toBe(1);
     router.dispose();
   });
 });

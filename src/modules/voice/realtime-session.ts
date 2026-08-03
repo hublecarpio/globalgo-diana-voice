@@ -231,6 +231,19 @@ export class RealtimeCallSession {
   private greeted = false;
   private sessionConfigured = false;
   private pendingEnd: "none" | "hangup" | "transfer" = "none";
+  // Hallazgo H1: guard de idempotencia del failover. Un solo failover puede
+  // dispararse por varias vias casi simultaneas (handshake timeout + error del
+  // WS). failoverPromise memoiza la ejecucion: la segunda invocacion reusa la
+  // misma promesa en vez de correr un segundo seguimiento multicanal.
+  private failoverPromise: Promise<void> | null = null;
+  // Hallazgo H4/H5: handles de los timers de drenaje de despedida. Se guardan
+  // para poder limpiarlos en end()/failover()/disposePrepared() y evitar que un
+  // interval/timeout huerfano dispare end() sobre una sesion ya cerrada.
+  private farewellPollTimer: NodeJS.Timeout | null = null;
+  private farewellFinalTimer: NodeJS.Timeout | null = null;
+  // Garantiza como maximo UN ciclo de drenaje: la segunda llamada a afterFarewell
+  // (p.ej. response.done + requestEnd del flow) se descarta.
+  private endScheduled = false;
   // Modo flow (VOICE_ORCHESTRATION_MODE=flow): la IA solo clasifica; el audio
   // sale de bloques pre-renderizados via RealtimeFlowRouter. En generative es
   // null y ningun camino nuevo se ejecuta.
@@ -356,22 +369,17 @@ export class RealtimeCallSession {
     });
     this.ws = ws;
 
-    const timer = setTimeout(() => {
-      if (ws.readyState !== WebSocket.OPEN) {
-        this.log.error("Timeout conectando a OpenAI Realtime");
-        ws.terminate();
-        this.failover("openai_timeout").catch(() => undefined);
-      }
-    }, env.OPENAI_REALTIME_TIMEOUT_MS);
-
+    // Hallazgo H1: el timeout del handshake lo cubre `handshakeTimeout` nativo del
+    // ws: al expirar emite un evento `error` ("Opening handshake has timed out")
+    // que ya cae en el handler de abajo y dispara failover. El setTimeout manual
+    // previo duplicaba ese disparo (doble failover). Se elimina; failoverPromise
+    // ademas hace idempotente cualquier disparo redundante.
     ws.on("open", () => {
-      clearTimeout(timer);
       this.log.info({ model: env.OPENAI_REALTIME_MODEL, preconnected: !this.attached }, "OpenAI Realtime conectado");
       this.configure();
     });
     ws.on("message", (data) => this.onMessage(data.toString()).catch((error) => this.log.error({ error }, "Realtime message failed")));
     ws.on("error", (error) => {
-      clearTimeout(timer);
       this.log.error({ error: (error as Error).message }, "Error WS OpenAI");
       this.failover("openai_error").catch(() => undefined);
     });
@@ -603,22 +611,73 @@ export class RealtimeCallSession {
     if (result.endCall) this.pendingEnd = result.endCall;
   }
 
+  /**
+   * Hallazgo H4/H5: drenaje de la despedida con timers RASTREADOS e idempotente.
+   * Antes creaba un setInterval + setTimeout locales sin guardar handles ni guard:
+   * dos llamadas (p.ej. response.done + requestEnd del flow) dejaban dos intervals
+   * vivos y, si la sesion cerraba por otra via, un timeout huerfano podia llamar
+   * end() sobre una sesion ya cerrada. Ahora: como maximo UN poll + UN timeout
+   * final, ambos guardados en this.farewellPollTimer/FinalTimer, con unref() para
+   * no bloquear el cierre del proceso, y limpiados en end()/failover()/dispose().
+   */
   private afterFarewell(action: "hangup" | "transfer") {
+    if (this.endScheduled || this.closed) {
+      this.log.debug({ action }, "afterFarewell ya programado o sesion cerrada; se ignora");
+      return;
+    }
+    this.endScheduled = true;
     const started = Date.now();
     const poll = setInterval(() => {
       if (this.closed) {
-        clearInterval(poll);
+        this.clearFarewellTimers();
         return;
       }
       if ((this.player?.pendingMs ?? 0) > 0 && Date.now() - started < 30_000) return;
-      clearInterval(poll);
-      setTimeout(() => {
+      // Deja de sondear y programa el corte final una sola vez.
+      if (this.farewellPollTimer) {
+        clearInterval(this.farewellPollTimer);
+        this.farewellPollTimer = null;
+      }
+      if (this.farewellFinalTimer) return;
+      this.farewellFinalTimer = setTimeout(() => {
+        this.farewellFinalTimer = null;
         if (!this.closed) this.end(action === "transfer" ? "transfer_requested" : "agent_hangup").catch(() => undefined);
       }, 500);
+      this.farewellFinalTimer.unref?.();
     }, 100);
+    this.farewellPollTimer = poll;
+    this.farewellPollTimer.unref?.();
   }
 
-  private async failover(reason: string) {
+  /** Hallazgo H4/H5: limpieza idempotente de los timers de despedida. */
+  private clearFarewellTimers(): void {
+    if (this.farewellPollTimer) {
+      clearInterval(this.farewellPollTimer);
+      this.farewellPollTimer = null;
+    }
+    if (this.farewellFinalTimer) {
+      clearTimeout(this.farewellFinalTimer);
+      this.farewellFinalTimer = null;
+    }
+  }
+
+  /**
+   * Hallazgo H1: failover estrictamente idempotente. Varias vias pueden pedir
+   * failover casi a la vez (timeout del handshake + evento error del WS). La
+   * primera invocacion crea failoverPromise; las siguientes reusan esa misma
+   * promesa, de modo que runFailedOutboundFollowUp corre COMO MAXIMO una vez por
+   * sesion y no se dispara un segundo seguimiento multicanal.
+   */
+  private failover(reason: string): Promise<void> {
+    if (this.failoverPromise) {
+      this.log.debug({ reason }, "Failover ya en curso; se ignora disparo redundante");
+      return this.failoverPromise;
+    }
+    this.failoverPromise = this.executeFailover(reason);
+    return this.failoverPromise;
+  }
+
+  private async executeFailover(reason: string) {
     if (!this.attached) {
       // Sesion preparada sin attach: descartar en silencio; el AudioSocket aun
       // puede llegar y seguira el camino frio (o legacy) sin follow-up prematuro.
@@ -662,6 +721,7 @@ export class RealtimeCallSession {
   disposePrepared(reason: string): void {
     if (this.closed || this.attached) return;
     this.closed = true;
+    this.clearFarewellTimers();
     removePreparedEntry(this.sessionId);
     this.log.info({ reason }, "Descartando sesion realtime preparada sin attach");
     try {
@@ -679,6 +739,10 @@ export class RealtimeCallSession {
       return;
     }
     this.closed = true;
+    // Hallazgo H4/H5: cancelar cualquier timer de despedida en vuelo antes de
+    // cerrar, para que ni el poll ni el timeout final actuen sobre la sesion ya
+    // cerrada (aunque end() ya es idempotente, esto libera los handles).
+    this.clearFarewellTimers();
     // Capturar stats antes de stop(): el flush del player altera pending/enqueued.
     const playback = this.player?.stats();
     const fluency = this.fluencySummary();

@@ -35,6 +35,34 @@ function speechLikely(lastSignalAt: number, now: number): boolean {
   return lastSignalAt > 0 && now - lastSignalAt <= SPEECH_LIKELY_WINDOW_MS;
 }
 
+/**
+ * Hallazgo H3: clave estable de dedupe de clasificaciones que NO depende solo de
+ * call_id. Se prueba en cascada call_id → item_id/id → response_id:output_index,
+ * de modo que el evento granular (response.function_call_arguments.done) y la red
+ * de seguridad (response.done, que trae el item dentro de `response`) produzcan la
+ * MISMA clave para el mismo turno y no se clasifique dos veces. Devuelve null si
+ * no hay ningun identificador utilizable (el llamador entonces no deduplica).
+ *
+ * @param source objeto del evento granular (msg) o del item de response.done.
+ * @param container respuesta contenedora (msg.response) en la red de seguridad.
+ */
+function classificationDedupeKey(source: any, container?: any): string | null {
+  const callId = typeof source?.call_id === "string" && source.call_id ? source.call_id : null;
+  if (callId) return `call:${callId}`;
+  const itemId =
+    (typeof source?.item_id === "string" && source.item_id ? source.item_id : null) ??
+    (typeof source?.id === "string" && source.id ? source.id : null);
+  if (itemId) return `item:${itemId}`;
+  const responseId =
+    (typeof source?.response_id === "string" && source.response_id ? source.response_id : null) ??
+    (typeof container?.id === "string" && container.id ? container.id : null);
+  if (responseId) {
+    const idx = Number.isInteger(source?.output_index) ? source.output_index : 0;
+    return `resp:${responseId}:${idx}`;
+  }
+  return null;
+}
+
 export function isFlowMode(): boolean {
   return env.VOICE_ORCHESTRATION_MODE === "flow";
 }
@@ -481,6 +509,9 @@ export type RouterLog = {
   info: (obj?: unknown, msg?: string) => void;
   warn: (obj?: unknown, msg?: string) => void;
   error: (obj?: unknown, msg?: string) => void;
+  // Opcional (hallazgos H2/H3): trazas de descarte de audio/clasificacion. Los
+  // dobles de test que solo exponen info/warn/error siguen siendo validos.
+  debug?: (obj?: unknown, msg?: string) => void;
 };
 
 export type FlowMetrics = {
@@ -536,6 +567,16 @@ export type FlowActionDeps = {
   requestEnd: (action: "hangup" | "transfer") => void;
   metrics: FlowMetrics;
   log: RouterLog;
+  /**
+   * Hallazgo H2: barge-in real en modo flow. Un `play`/`speakText` resuelve su
+   * audio de forma asincrona (getActiveBlock/synthesize). Si mientras tanto el
+   * cliente habla y se hace flush, ese audio ya obsoleto NO debe encolarse. El
+   * router inyecta shouldAbort(): captura la generacion de reproduccion al
+   * despachar y devuelve true si un barge-in la invalido despues. applyFlowActions
+   * lo consulta tras cada await, justo antes de enqueuePcm. Ausente en llamadas
+   * directas (tests) → nunca aborta (comportamiento previo).
+   */
+  shouldAbort?: () => boolean;
 };
 
 export function parseValidateIdentityOutput(output: string): boolean {
@@ -568,6 +609,12 @@ export async function applyFlowActions(
           deps.log.error({ error, key: action.key }, "flow: error resolviendo bloque de guion");
         }
         if (resolved) {
+          // Hallazgo H2: si un barge-in ocurrio mientras se resolvia el bloque,
+          // no encolar audio obsoleto tras el flush.
+          if (deps.shouldAbort?.()) {
+            deps.log.debug?.({ key: action.key }, "flow: barge-in durante resolucion del bloque; se descarta el audio");
+            break;
+          }
           deps.enqueuePcm(resolved.pcm);
           deps.metrics.blocksPlayed += 1;
           spoke = true;
@@ -588,6 +635,11 @@ export async function applyFlowActions(
           deps.log.error({ key: action.key }, "flow: fallo la sintesis de contingencia del bloque");
           break;
         }
+        // Hallazgo H2: descartar la contingencia sintetizada si hubo barge-in.
+        if (deps.shouldAbort?.()) {
+          deps.log.debug?.({ key: action.key }, "flow: barge-in durante sintesis de contingencia; se descarta el audio");
+          break;
+        }
         deps.enqueuePcm(pcm);
         deps.metrics.fallbackSynth += 1;
         spoke = true;
@@ -598,6 +650,11 @@ export async function applyFlowActions(
         const pcm = await deps.synthesize(action.text);
         if (!pcm) {
           deps.log.error({ textPreview: action.text.slice(0, 80) }, "flow: fallo speakText");
+          break;
+        }
+        // Hallazgo H2: descartar el texto sintetizado si hubo barge-in mientras tanto.
+        if (deps.shouldAbort?.()) {
+          deps.log.debug?.({ textPreview: action.text.slice(0, 80) }, "flow: barge-in durante speakText; se descarta el audio");
           break;
         }
         deps.enqueuePcm(pcm);
@@ -721,6 +778,13 @@ export class RealtimeFlowRouter {
   private idleSince: number | null = null;
   /** true entre speech_started y speech_stopped/clasificacion: el watchdog de silencio no cuenta (hallazgo 2). */
   private speechInProgress = false;
+  /**
+   * Hallazgo H2: generacion de reproduccion. Cada barge-in aceptado (flush) y
+   * cada dispose la incrementan; dispatch captura su valor y aborta el encolado
+   * si cambio mientras se resolvia/sintetizaba el audio. Es el mecanismo que
+   * evita encolar bloques obsoletos despues de que el cliente interrumpio.
+   */
+  private playbackEpoch = 0;
 
   constructor(
     private session: any,
@@ -777,6 +841,10 @@ export class RealtimeFlowRouter {
       return;
     }
     this.metrics.bargeIns += 1;
+    // Hallazgo H2: invalidar la generacion ANTES del flush. Cualquier dispatch en
+    // vuelo que resuelva su audio despues de este punto vera shouldAbort()===true
+    // y no encolara sobre la cola ya vaciada.
+    this.playbackEpoch += 1;
     this.host.flushPlayback();
   }
 
@@ -789,8 +857,16 @@ export class RealtimeFlowRouter {
   async onFunctionCall(msg: any): Promise<void> {
     if (this.disposed) return;
     const callId = typeof msg?.call_id === "string" && msg.call_id ? msg.call_id : null;
-    if (callId && this.processedCallIds.has(callId)) return;
-    if (callId) this.rememberCallId(callId);
+    // Hallazgo H3: la clave de dedupe no depende SOLO de call_id. Si el evento
+    // llega sin call_id, se cae a item_id → response_id:output_index. Sin esto,
+    // un evento sin call_id no se dedupe y onResponseDone (red de seguridad) lo
+    // reprocesaba, clasificando dos veces el mismo turno.
+    const dedupeKey = classificationDedupeKey(msg);
+    if (dedupeKey && this.processedCallIds.has(dedupeKey)) {
+      this.host.log.debug?.({ dedupeKey }, "flow: clasificacion duplicada descartada (onFunctionCall)");
+      return;
+    }
+    if (dedupeKey) this.rememberCallId(dedupeKey);
     if (msg?.name !== CLASSIFIER_TOOL_NAME) {
       this.host.log.warn({ name: msg?.name }, "flow: tool inesperada en modo router");
       return;
@@ -817,8 +893,15 @@ export class RealtimeFlowRouter {
       }
       sawClassification = true;
       const callId = typeof item.call_id === "string" && item.call_id ? item.call_id : null;
-      if (callId && this.processedCallIds.has(callId)) continue;
-      if (callId) this.rememberCallId(callId);
+      // Hallazgo H3: misma clave de dedupe que onFunctionCall. La red de seguridad
+      // combina identificadores del item (call_id/id) y de la respuesta contenedora
+      // (id) para reconocer un turno ya procesado por el evento granular.
+      const dedupeKey = classificationDedupeKey(item, msg?.response);
+      if (dedupeKey && this.processedCallIds.has(dedupeKey)) {
+        this.host.log.debug?.({ dedupeKey }, "flow: clasificacion duplicada descartada (onResponseDone)");
+        continue;
+      }
+      if (dedupeKey) this.rememberCallId(dedupeKey);
       let args: any = {};
       try {
         args = JSON.parse(item.arguments || "{}");
@@ -850,6 +933,9 @@ export class RealtimeFlowRouter {
 
   dispose(): void {
     this.disposed = true;
+    // Hallazgo H2: invalidar la generacion para que cualquier audio en vuelo no
+    // se encole tras el cierre (shouldAbort tambien mira this.disposed).
+    this.playbackEpoch += 1;
     this.stopSilenceWatch();
   }
 
@@ -923,6 +1009,10 @@ export class RealtimeFlowRouter {
 
   private async dispatch(result: FlowResult): Promise<{ spoke: boolean }> {
     const vars = buildFlowVars(this.ctx, this.promiseSlots, new Date());
+    // Hallazgo H2: generacion capturada al inicio del dispatch. Si un barge-in (o
+    // dispose) la incrementa mientras se resuelve/sintetiza el audio, shouldAbort()
+    // devuelve true y applyFlowActions descarta el encolado obsoleto.
+    const epoch = this.playbackEpoch;
     const deps: FlowActionDeps = {
       customerId: this.ctx.customerId,
       vars,
@@ -953,7 +1043,8 @@ export class RealtimeFlowRouter {
       now: () => new Date(),
       requestEnd: (action) => this.host.requestEnd(action),
       metrics: this.metrics,
-      log: this.host.log
+      log: this.host.log,
+      shouldAbort: () => this.disposed || this.playbackEpoch !== epoch
     };
     return applyFlowActions(result.actions, deps);
   }

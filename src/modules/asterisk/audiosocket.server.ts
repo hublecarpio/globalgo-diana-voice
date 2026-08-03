@@ -41,6 +41,12 @@ type ConnectionState = {
   realtime?: RealtimeCallSession;
   keepAlive?: NodeJS.Timeout;
   finished: boolean;
+  // Observabilidad preventiva del formato AudioSocket: frames de audio (0x10)
+  // cuyo payload no mide EXPECTED_AUDIO_FRAME_BYTES. Solo se OBSERVA (no se
+  // valida ni se descarta): un contador acumulado + un flag para loguear solo el
+  // primero por sesion (rate-limit), con resumen al cerrar.
+  unexpectedFrameSizes: number;
+  unexpectedFrameLogged: boolean;
 };
 
 export const audioSocketState: AudioSocketState = {
@@ -54,6 +60,11 @@ export const audioSocketState: AudioSocketState = {
 const MIN_SPEECH_BYTES = 3_200;
 const MIN_SPEECH_FRAMES = 4;
 const END_OF_TURN_SILENCE_FRAMES = 8;
+// slin16 8kHz mono a 20ms/frame = 320 bytes. Es el tamaño esperado de un frame
+// de audio AudioSocket (0x10) con la config actual. Solo se usa para OBSERVAR
+// desviaciones (ver ConnectionState.unexpectedFrameSizes); no se valida ni se
+// altera el pipeline de audio en esta fase.
+const EXPECTED_AUDIO_FRAME_BYTES = 320;
 
 function encodeFrame(type: number, payload: Buffer) {
   const header = Buffer.alloc(3);
@@ -369,6 +380,23 @@ function processFramedBuffer(socket: net.Socket, chunk: Buffer, state: Connectio
     // Tras un puente/cierre no procesar mas audio: el canal ya no es nuestro.
     if (state.finished) continue;
     if (type === 0x10) {
+      // Observabilidad preventiva (sin validar ni descartar): si el frame de
+      // audio no mide lo esperado, contarlo y loguear SOLO el primero por sesion
+      // para no inundar el log por-frame. El resumen acumulado va al cerrar.
+      if (payload.length !== EXPECTED_AUDIO_FRAME_BYTES) {
+        state.unexpectedFrameSizes += 1;
+        if (!state.unexpectedFrameLogged) {
+          state.unexpectedFrameLogged = true;
+          logger.warn({
+            event: "unexpected_audiosocket_frame_size",
+            sessionId: state.sessionId,
+            channelId: state.channelId,
+            frameBytes: payload.length,
+            expectedBytes: EXPECTED_AUDIO_FRAME_BYTES,
+            mode: state.mode
+          }, "AudioSocket: frame de audio con tamaño inesperado (primera ocurrencia; solo observacion)");
+        }
+      }
       processAudioFrame(socket, state, payload);
       continue;
     }
@@ -397,7 +425,9 @@ export async function startAudioSocketServer() {
       speechFrames: 0,
       transcribing: false,
       mode: "legacy",
-      finished: false
+      finished: false,
+      unexpectedFrameSizes: 0,
+      unexpectedFrameLogged: false
     };
     logger.info({ sessionId: session.id, channelId }, "AudioSocket client connected");
 
@@ -410,6 +440,17 @@ export async function startAudioSocketServer() {
     });
 
     socket.on("close", () => {
+      // Observabilidad preventiva: resumen acumulado de frames con tamaño
+      // inesperado (0 en el caso sano; no se loguea para no meter ruido).
+      if (state.unexpectedFrameSizes > 0) {
+        logger.warn({
+          event: "unexpected_audiosocket_frame_size_summary",
+          sessionId: state.sessionId,
+          channelId: state.channelId,
+          count: state.unexpectedFrameSizes,
+          expectedBytes: EXPECTED_AUDIO_FRAME_BYTES
+        }, "AudioSocket: resumen de frames de audio con tamaño inesperado en la sesion");
+      }
       // Cierra la escucha de supervision (idempotente; el camino realtime tambien la cierra en end()).
       closeListenSession(state.sessionId);
       if (state.keepAlive) clearInterval(state.keepAlive);
