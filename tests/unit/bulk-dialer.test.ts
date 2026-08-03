@@ -51,3 +51,61 @@ describe("bulk dialer: modo cola con espera (Fase A2)", () => {
     expect(status?.winnerSessionId).toBeFalsy();
   });
 });
+
+describe("bulk dialer: transfer_first_answer_others_ai (winner transfiere, otros con IA)", () => {
+  it("1-3: A gana (transfer); B y C que contestan despues permanecen con IA (null), sin hangup", async () => {
+    const group = await createBulkGroup("transfer_first_answer_others_ai");
+    await registerBulkSession(group.id, "A");
+    await registerBulkSession(group.id, "B");
+    await registerBulkSession(group.id, "C");
+
+    expect(await notifyBulkSessionAttached("A")).toBe("transfer"); // 1) primer answer = winner
+    expect(await notifyBulkSessionAttached("B")).toBe(null);       // 2) despues -> IA
+    expect(await notifyBulkSessionAttached("C")).toBe(null);       // 3) despues -> IA
+
+    const status = await bulkGroupStatus(group.id);
+    expect(status?.winnerSessionId).toBe("A");
+    // NO se marca done: startBulkDial sigue originando para que B/C contesten.
+    expect(status?.done).toBe(false);
+  });
+
+  it("4: A y B casi simultaneos -> solo UNO gana; el resto permanece con IA", async () => {
+    const group = await createBulkGroup("transfer_first_answer_others_ai");
+    await Promise.all(["A", "B", "C"].map((s) => registerBulkSession(group.id, s)));
+
+    const decisions = await Promise.all(["A", "B", "C"].map((s) => notifyBulkSessionAttached(s)));
+    expect(decisions.filter((d) => d === "transfer")).toHaveLength(1); // solo 1 winner
+    expect(decisions.filter((d) => d === null)).toHaveLength(2);       // los demas -> IA
+    expect(decisions.filter((d) => d === "hangup")).toHaveLength(0);   // 5) nadie se cuelga
+  });
+
+  it("5: un perdedor del winner claim continua con IA (null), NUNCA hangup", async () => {
+    const group = await createBulkGroup("transfer_first_answer_others_ai");
+    await registerBulkSession(group.id, "A");
+    await registerBulkSession(group.id, "B");
+    await notifyBulkSessionAttached("A"); // A gana
+    expect(await notifyBulkSessionAttached("B")).toBe(null); // B perdio -> IA, no hangup
+  });
+
+  it("6: no duplicate transfer aunque el winner haga attach dos veces", async () => {
+    const group = await createBulkGroup("transfer_first_answer_others_ai");
+    await registerBulkSession(group.id, "A");
+    await registerBulkSession(group.id, "B");
+    const first = await notifyBulkSessionAttached("A");
+    const again = await notifyBulkSessionAttached("A"); // re-attach del mismo winner
+    const other = await notifyBulkSessionAttached("B");
+    expect(first).toBe("transfer");
+    expect(again).toBe(null);   // no segunda transferencia
+    expect(other).toBe(null);
+    expect([first, again, other].filter((d) => d === "transfer")).toHaveLength(1);
+  });
+
+  it("backward-compat: transfer_first_answer sigue colgando a los perdedores", async () => {
+    const group = await createBulkGroup("transfer_first_answer");
+    await registerBulkSession(group.id, "A");
+    await registerBulkSession(group.id, "B");
+    expect(await notifyBulkSessionAttached("A")).toBe("transfer");
+    expect(await notifyBulkSessionAttached("B")).toBe("hangup"); // sin cambios
+    expect((await bulkGroupStatus(group.id))?.done).toBe(true);  // legacy sí marca done
+  });
+});

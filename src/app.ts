@@ -208,7 +208,7 @@ export async function buildApp() {
   app.post("/voice/calls/bulk", async (request) => {
     const body = z.object({
       customerIds: z.array(z.string().uuid()).min(1).max(20),
-      mode: z.enum(["diana", "transfer_first_answer"]).default("transfer_first_answer")
+      mode: z.enum(["diana", "transfer_first_answer", "transfer_first_answer_others_ai"]).default("transfer_first_answer")
     }).parse(request.body);
     const { startBulkDial } = await import("./modules/voice/bulk-dialer.js");
     const result = await startBulkDial({ customerIds: body.customerIds, mode: body.mode, requestedBy: "api-bulk" });

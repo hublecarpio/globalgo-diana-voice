@@ -17,7 +17,7 @@ import { getRedis } from "../../config/redis.js";
  * en memoria de proceso, conservando EXACTAMENTE la misma semantica.
  */
 
-export type BulkMode = "diana" | "transfer_first_answer" | "queue";
+export type BulkMode = "diana" | "transfer_first_answer" | "transfer_first_answer_others_ai" | "queue";
 
 type BulkGroup = {
   id: string;
@@ -123,13 +123,21 @@ export async function notifyBulkSessionAttached(sessionId: string): Promise<Bulk
         logger.info({ groupId, sessionId }, "Bulk dialer: contestado -> cola con espera (nadie se cuelga)");
         return "queue";
       }
-      if (mode !== "transfer_first_answer") return null;
+      if (mode !== "transfer_first_answer" && mode !== "transfer_first_answer_others_ai") return null;
       // HSETNX: 1 => este sessionId gano la carrera; 0 => ya habia ganador.
       const won = await redis.hsetnx(groupKey(groupId), "winner", sessionId);
       if (won === 1) {
-        await redis.hset(groupKey(groupId), "done", "1");
-        logger.info({ groupId, sessionId }, "Bulk dialer: primer contestado gana el puente al operador");
+        // Solo el modo legacy detiene el marcado (done=1 => no se originan mas
+        // llamadas). El modo *_others_ai NO marca done: sigue originando para que
+        // los demas contesten y se queden con su propia sesion IA.
+        if (mode === "transfer_first_answer") await redis.hset(groupKey(groupId), "done", "1");
+        logger.info({ groupId, sessionId, mode }, "Bulk dialer: primer contestado gana el puente al operador");
         return "transfer";
+      }
+      // Perdedor: el legacy cuelga; *_others_ai permanece con IA (decision null).
+      if (mode === "transfer_first_answer_others_ai") {
+        logger.info({ groupId, sessionId }, "Bulk dialer: ya hay winner; este contestado permanece con IA (others_ai)");
+        return null;
       }
       return "hangup";
     } catch (error) {
@@ -144,11 +152,15 @@ export async function notifyBulkSessionAttached(sessionId: string): Promise<Bulk
     logger.info({ groupId, sessionId }, "Bulk dialer: contestado -> cola con espera (nadie se cuelga)");
     return "queue";
   }
-  if (group.mode !== "transfer_first_answer") return null;
-  if (group.done) return "hangup";
-  group.done = true;
+  if (group.mode !== "transfer_first_answer" && group.mode !== "transfer_first_answer_others_ai") return null;
+  // winnerSessionId es el marcador atomico de ganador (equivalente a HSETNX). En
+  // legacy coincide con done; en *_others_ai NO se toca done (se siguen originando).
+  if (group.winnerSessionId) {
+    return group.mode === "transfer_first_answer_others_ai" ? null : "hangup";
+  }
   group.winnerSessionId = sessionId;
-  logger.info({ groupId, sessionId }, "Bulk dialer: primer contestado gana el puente al operador");
+  if (group.mode === "transfer_first_answer") group.done = true;
+  logger.info({ groupId, sessionId, mode: group.mode }, "Bulk dialer: primer contestado gana el puente al operador");
   return "transfer";
 }
 
@@ -200,7 +212,7 @@ export async function startBulkDial(input: {
   const mode: BulkMode = input.mode ?? "transfer_first_answer";
   // Tanto el puente legacy como la cola (el operador entra como miembro por el
   // trunk usando TRANSFER_NUMBER) necesitan la linea del operador configurada.
-  if ((mode === "transfer_first_answer" || mode === "queue") && !env.TRANSFER_NUMBER?.trim()) {
+  if ((mode === "transfer_first_answer" || mode === "transfer_first_answer_others_ai" || mode === "queue") && !env.TRANSFER_NUMBER?.trim()) {
     throw new Error("TRANSFER_NUMBER no configurado: no hay linea de operador para el puente/cola");
   }
   const { originateCustomerAsteriskCall } = await import("./voice-orchestrator.service.js");
