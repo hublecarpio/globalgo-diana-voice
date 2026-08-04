@@ -26,6 +26,7 @@ import { finishVoiceSession, runFailedOutboundFollowUp } from "./voice-orchestra
 import { closeSession as closeListenSession, tapInbound, tapOutbound } from "./live-listen.js";
 import { SessionRecorder } from "./voice-recording.js";
 import { RealtimeFlowRouter, buildFlowSessionConfig, createRealtimeFlowRouter, isFlowMode } from "./realtime-router.js";
+import { isElevenLabsConfigured, synthesizeElevenLabs } from "./elevenlabs.service.js";
 
 const FRAME_AUDIO = 0x10;
 const SILENCE_ULAW_BYTE = 0xff;
@@ -271,6 +272,13 @@ export class RealtimeCallSession {
   // sale de bloques pre-renderizados via RealtimeFlowRouter. En generative es
   // null y ningun camino nuevo se ejecuta.
   private readonly flowMode = isFlowMode();
+  // Feature aditiva: en generativo, si VOICE_REALTIME_TTS=elevenlabs y hay API key,
+  // el modelo produce TEXTO y ElevenLabs lo habla (voz custom). No afecta flow ni
+  // el voice-to-voice nativo (default). epoch/abort para descartar TTS obsoleto en
+  // barge-in.
+  private readonly externalTts = !this.flowMode && env.VOICE_REALTIME_TTS === "elevenlabs" && isElevenLabsConfigured();
+  private ttsEpoch = 0;
+  private ttsAbort: AbortController | null = null;
   private flowRouter: RealtimeFlowRouter | null = null;
   private log: ReturnType<typeof logger.child>;
   private recorder: SessionRecorder | null = null;
@@ -435,6 +443,23 @@ export class RealtimeCallSession {
       return;
     }
 
+    if (this.externalTts) {
+      // Modo voz custom: el modelo SOLO emite texto; ElevenLabs sintetiza la voz.
+      this.send({
+        type: "session.update",
+        session: {
+          type: "realtime",
+          output_modalities: ["text"],
+          reasoning: { effort: env.OPENAI_REALTIME_REASONING_EFFORT },
+          instructions: buildRealtimeInstructions(this.session),
+          audio: { input: audioInput },
+          tools: realtimeToolDefinitions(),
+          tool_choice: "auto"
+        }
+      });
+      return;
+    }
+
     this.send({
       type: "session.update",
       session: {
@@ -494,6 +519,15 @@ export class RealtimeCallSession {
       case "response.audio_transcript.done":
         if (msg.transcript) await persistRealtimeTurn(this.session, { assistantText: msg.transcript });
         break;
+      case "response.output_text.done":
+      case "response.text.done":
+        // Modo voz custom (ElevenLabs): el modelo emitio texto -> lo persistimos y
+        // lo hablamos con la voz de ElevenLabs.
+        if (this.externalTts && typeof msg.text === "string" && msg.text.trim()) {
+          await persistRealtimeTurn(this.session, { assistantText: msg.text });
+          await this.speakExternalTts(msg.text);
+        }
+        break;
       case "response.function_call_arguments.done":
         if (this.flowMode) await this.flowRouter?.onFunctionCall(msg);
         else await this.onToolCall(msg);
@@ -535,8 +569,36 @@ export class RealtimeCallSession {
     this.player.enqueue(decodeRealtimeAudio(msg.delta));
   }
 
+  /**
+   * Voz custom: sintetiza el texto del modelo con ElevenLabs y lo encola. Captura
+   * la generacion (ttsEpoch); si un barge-in la invalida mientras sintetiza, el
+   * audio no se encola (evita hablar sobre lo ya interrumpido).
+   */
+  private async speakExternalTts(text: string) {
+    if (!this.player) return;
+    const epoch = ++this.ttsEpoch;
+    try { this.ttsAbort?.abort(); } catch { /* noop */ }
+    const controller = new AbortController();
+    this.ttsAbort = controller;
+    const startedAt = this.turnStartedAt;
+    const pcm = await synthesizeElevenLabs(text, controller.signal);
+    if (!pcm || epoch !== this.ttsEpoch || this.closed) return; // barge-in / superado / cerrado
+    if (this.awaitingFirstAudioDelta && startedAt) {
+      this.ttfbSamplesMs.push(Date.now() - startedAt);
+      this.awaitingFirstAudioDelta = false;
+    }
+    this.player.setResponseActive(true);
+    this.player.enqueue(pcm);
+    this.player.startDraining();
+  }
+
   private onSpeechStarted() {
     if (!this.player) return;
+    // Voz custom: barge-in aborta la sintesis en vuelo e invalida su generacion.
+    if (this.externalTts) {
+      this.ttsEpoch += 1;
+      try { this.ttsAbort?.abort(); } catch { /* noop */ }
+    }
     // Modo signal: con el player totalmente ocioso (nada sonando ni encolado) y
     // sin voz confirmada por el gate en los ultimos ~500ms, el speech_started
     // del VAD se trata como ruido. Si hay audio nuestro sonando o por sonar,
@@ -765,6 +827,9 @@ export class RealtimeCallSession {
       return;
     }
     this.closed = true;
+    // Voz custom: abortar cualquier sintesis ElevenLabs en vuelo.
+    this.ttsEpoch += 1;
+    try { this.ttsAbort?.abort(); } catch { /* noop */ }
     // Hallazgo H4/H5: cancelar cualquier timer de despedida en vuelo antes de
     // cerrar, para que ni el poll ni el timeout final actuen sobre la sesion ya
     // cerrada (aunque end() ya es idempotente, esto libera los handles).

@@ -52,6 +52,13 @@ const envSchema = z.object({
   OPENAI_REALTIME_MODEL: z.string().default("gpt-realtime-2"),
   OPENAI_REALTIME_VOICE: z.string().default("cedar"),
   OPENAI_REALTIME_VOICE_ID: z.string().optional(),
+  // Voz del modo generativo: "openai" = voice-to-voice nativo (default, no cambia
+  // nada existente); "elevenlabs" = el modelo genera TEXTO y ElevenLabs lo habla
+  // (voz custom). Aditivo: solo actua en modo generativo cuando se elige elevenlabs.
+  VOICE_REALTIME_TTS: z.enum(["openai", "elevenlabs"]).default("openai"),
+  ELEVENLABS_API_KEY: z.string().optional(),
+  ELEVENLABS_VOICE_ID: z.string().default("tr5ebeJkokcYWKLIWXxN"),
+  ELEVENLABS_MODEL: z.string().default("eleven_flash_v2_5"),
   OPENAI_REALTIME_SPEED: z.coerce.number().min(0.25).max(1.5).default(1),
   OPENAI_REALTIME_REASONING_EFFORT: z.enum(["minimal", "low", "medium", "high", "xhigh"]).default("minimal"),
   OPENAI_REALTIME_TIMEOUT_MS: z.coerce.number().default(15000),
