@@ -108,9 +108,12 @@ describe("realtime DOCUMENT_STRICT invariants (a-q)", () => {
     expect(strictPrompt).toContain("Hasta que la fecha de nacimiento coincida, no reveles cuotas, montos, mora, vehiculo ni consecuencias");
   });
 
-  it("b: closes cordially on mismatched birth date without revealing financial data", () => {
+  it("b: on mismatched birth date reconfirms once, then closes for crossed data without revealing financial data", () => {
     expect(strictPrompt).toContain("datos cruzados");
-    expect(strictPrompt).toContain("NO reveles informacion financiera");
+    // Nueva política: reconfirmar una vez antes de cerrar (no colgar al primer intento).
+    expect(strictPrompt).toMatch(/PRIMERA vez|reconfirma|repita/i);
+    expect(strictPrompt).toMatch(/SEGUNDA vez/i);
+    expect(strictPrompt).toMatch(/reveles informacion financiera/i); // sigue sin revelar dato financiero
   });
 
   it("c: reveals nothing to third parties, deniers or on doubt", () => {
@@ -320,9 +323,8 @@ describe("apego textual anti-repeticion (agente D)", () => {
 
   it("el cierre por datos cruzados es el texto literal exacto del provider mock, seguido de finalizar_llamada", () => {
     expect(strictPrompt).toContain('"Disculpa la molestia, parece que tengo los datos cruzados. Voy a verificar y te contacto luego."');
-    expect(strictPrompt).toContain("el UNICO texto permitido para ese cierre");
-    expect(strictPrompt).toContain("Dilo y usa finalizar_llamada de inmediato");
-    expect(strictPrompt).toContain("NO parafrasees ese cierre por datos cruzados");
+    expect(strictPrompt).toContain("el UNICO texto permitido");
+    expect(strictPrompt).toContain("usa finalizar_llamada"); // el cierre (tras reconfirmar) usa finalizar_llamada con el texto literal
   });
 
   it("la regla general de literalidad 'tal cual' abre las reglas duras", () => {

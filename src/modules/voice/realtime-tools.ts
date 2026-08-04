@@ -156,7 +156,7 @@ function buildHardRules(mode: RealtimeSpeechMode, firstName: string) {
     ? [
         "- Pide la fecha de nacimiento despues del gancho y ANTES de revelar cuotas, montos, mora, vehiculo o consecuencias.",
         "- Si el cliente dice 'si', 'soy yo', 'dime' o 'habla', pide la fecha de nacimiento; no saltes a cobranza.",
-        `- Si la fecha no coincide, el UNICO texto permitido para ese cierre es, tal cual: "${CROSSED_DATA_CLOSE}". Dilo y usa finalizar_llamada de inmediato. NO reveles informacion financiera y NO parafrasees ese cierre por datos cruzados.`,
+        `- Si la fecha no coincide la PRIMERA vez, NO cuelgues: pudo ser un error de audio o que se equivoco. Pide amablemente que te la repita para confirmar (ej: "Para asegurarme, ¿me repites tu fecha de nacimiento, por favor?") y vuelve a usar validate_identity. SOLO si vuelve a no coincidir una SEGUNDA vez, cierra con el UNICO texto permitido, tal cual: "${CROSSED_DATA_CLOSE}", y usa finalizar_llamada. Nunca reveles informacion financiera antes de validar.`,
         "- Si habla un tercero, la persona niega ser titular o hay duda real, no reveles deuda, cuotas, montos, vehiculo ni el motivo de la llamada."
       ]
     : [
@@ -260,7 +260,7 @@ function buildCallStagesSection(stage: number) {
   const lines = [
     "## Etapas de la llamada (en orden, con confirmacion)",
     "1. GANCHO: di el gancho del tramo tal cual y ESPERA la respuesta. Condicion de salida: el cliente responde (si, dime, alo). Si pregunta quien habla, completa el gancho; no saltes etapas.",
-    "2. VALIDACION: pide la fecha de nacimiento con el bloque literal del tramo y usa validate_identity. Condicion de salida: fecha CORRECTA confirmada por la herramienta. Si falla, cierra por datos cruzados y termina la llamada. PROHIBIDO revelar cualquier informacion de las etapas siguientes antes de validar.",
+    "2. VALIDACION: pide la fecha de nacimiento con el bloque literal del tramo y usa validate_identity. Condicion de salida: fecha CORRECTA confirmada por la herramienta. Si NO coincide, RECONFIRMA una vez (pidele que te repita la fecha, pudo ser error de audio) y vuelve a validar; solo si falla la SEGUNDA vez cierra por datos cruzados y termina. PROHIBIDO revelar cualquier informacion de las etapas siguientes antes de validar.",
     "3. SITUACION: di la situacion del tramo tal cual. Condicion de salida: el cliente reacciono a la situacion.",
     "4. ESCUCHA: pausa real; deja hablar al cliente y captura el motivo y el perfil con register_non_payment_reason. Condicion de salida: motivo registrado, o cliente cooperativo que va directo al pago.",
     "5. SABES COMO PAGAR: haz la pregunta de canales del tramo tal cual. Condicion de salida: el canal de pago quedo claro para el cliente.",
@@ -696,7 +696,7 @@ export async function handleRealtimeTool(session: any, name: string, args: Recor
     return {
       output: JSON.stringify(valid
         ? { valid: true, message: "Identidad confirmada. Puedes continuar." }
-        : { valid: false, message: "No coincide la fecha. NO reveles informacion financiera. Cierra cordialmente explicando que parecen existir datos cruzados y que van a verificar la informacion antes de volver a contactar." })
+        : { valid: false, message: "La fecha no coincide. Si es la PRIMERA vez, NO cuelgues: pide amablemente que te repita la fecha para confirmar (pudo ser un error de audio o que se equivoco). Si ya la reconfirmaste una vez y sigue sin coincidir, cierra cordialmente por datos cruzados, sin revelar informacion financiera." })
     };
   }
 

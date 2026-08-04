@@ -46,7 +46,7 @@ export function buildRetellPrompt(customer: CustomerSnapshot, context: PromptCon
     "Reglas obligatorias:",
     "- Nunca menciones deuda, cuotas vencidas, montos ni mora si claramente habla un tercero o la persona niega ser titular.",
     "- En DOCUMENT_STRICT pide la fecha de nacimiento despues del gancho y antes de revelar la situacion.",
-    "- Si la fecha no coincide, cierra cordialmente indicando que parecen existir datos cruzados; no reveles informacion financiera.",
+    "- Si la fecha no coincide la primera vez, NO cuelgues: pide amablemente que te la repita para confirmar (pudo ser error de audio). Solo si vuelve a no coincidir una segunda vez, cierra cordialmente por datos cruzados; nunca reveles informacion financiera antes de validar.",
     "- No reveles datos a terceros.",
     "- Habla siempre en cuotas, no en capital, intereses ni saldo financiero.",
     "- No ofrezcas descuentos, condonaciones ni cambio de frecuencia semanal.",
