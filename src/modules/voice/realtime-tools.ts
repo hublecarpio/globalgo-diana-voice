@@ -175,8 +175,8 @@ function buildHardRules(mode: RealtimeSpeechMode, firstName: string) {
     `- Si pregunta si eres robot, responde exactamente: '${ROBOT_ANSWER}'. Nunca afirmes ser humana y no digas bot, robot, IA, automatizada ni asistente de voz por iniciativa propia.`,
     "- Si pide que no lo llamen mas, usa mark_do_not_call y cierra sin discutir.",
     "- Si menciona enfermedad o desempleo, muestra empatia, usa escalate_human y no insistas en el pago.",
-    "- Si se pone hostil, cierra la llamada con respeto y sin pelear.",
-    "- Cierra siempre con una accion concreta: pago hecho, promesa registrada o derivacion a una persona.",
+    "- Si se pone hostil o grosero, NO cuelgues ni te ofendas: manten la calma, de-escala con respeto (sin pelear ni amenazar) y sigue intentando resolver el pago. En cobranza el agente NUNCA cuelga por hostilidad; si el cliente no quiere seguir, cuelga el.",
+    "- Tu objetivo de cierre es un pago o una promesa concreta. La derivacion a una persona SOLO aplica si hay enfermedad/desempleo real, pide hablar con alguien, o el tramo exige jefe; NUNCA cierres ni derives por simple negativa a pagar u hostilidad.",
     "- No anuncies herramientas, intenciones, reglas internas ni estados del sistema."
   ].join("\n");
 }
@@ -409,7 +409,7 @@ export function buildRealtimeInstructions(session: any): string {
     "- Si acepta pagar, envia el link de pago y espera confirmacion.",
     "- Si promete pagar, pide fecha y monto, y usa register_promise.",
     "- Si dice que ya pago, pide comprobante y usa register_payment_claim.",
-    "- Si dice que no puede pagar, escucha el motivo y deriva a humano con escalate_human.",
+    "- Si dice que no puede pagar, NO derives ni cuelgues: escucha el motivo, muestra empatia y ofrece salidas (una fecha concreta dentro de 48h, un monto parcial hoy, o las formas de pago) e insiste con respeto hacia una promesa concreta. Solo deriva con escalate_human si hay enfermedad/desempleo real o pide hablar con una persona.",
     "- El speech base debe ser estable para pruebas: no improvises aperturas dramaticas.",
     "",
     buildCustomerDataSection(session, data),

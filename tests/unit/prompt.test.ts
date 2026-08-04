@@ -148,8 +148,9 @@ describe("realtime DOCUMENT_STRICT invariants (a-q)", () => {
     expect(strictPrompt).toContain("usa escalate_human y no insistas en el pago");
   });
 
-  it("j: hostility ends the call with respect", () => {
-    expect(strictPrompt).toContain("Si se pone hostil, cierra la llamada con respeto");
+  it("j: hostility does NOT end the call — de-escalates and keeps insisting", () => {
+    expect(strictPrompt).toMatch(/hostil.*NO cuelgues|NUNCA cuelga por hostilidad/i);
+    expect(strictPrompt).toMatch(/de-escala|manten la calma/i);
   });
 
   it("k: stage 3 never approves refinancing alone and coordinates with the boss", () => {
@@ -200,8 +201,9 @@ describe("realtime DOCUMENT_STRICT invariants (a-q)", () => {
     expect(strictPrompt).toContain("cierra y programa reintento");
   });
 
-  it("p: always closes with a concrete action", () => {
-    expect(strictPrompt).toContain("Cierra siempre con una accion concreta: pago hecho, promesa registrada o derivacion");
+  it("p: aims to close with payment/promise; derivation only for legit cases, never on refusal/hostility", () => {
+    expect(strictPrompt).toMatch(/objetivo de cierre es un pago o una promesa/i);
+    expect(strictPrompt).toMatch(/NUNCA cierres ni derives por simple negativa a pagar u hostilidad/i);
   });
 
   it("q: uses previous history instead of faking a first contact", () => {
@@ -406,7 +408,7 @@ describe("realtime speech modes", () => {
     expect(prompt).toContain("Yape, Plin, transferencia o ventanilla exigen comprobante por WhatsApp");
     expect(prompt).toContain(ROBOT_ANSWER);
     expect(prompt).toContain("usa mark_do_not_call y cierra sin discutir");
-    expect(prompt).toContain("Cierra siempre con una accion concreta");
+    expect(prompt).toMatch(/objetivo de cierre es un pago o una promesa/i);
   });
 });
 
