@@ -26,6 +26,8 @@ import { retellAdapter } from "./modules/retell/retell.adapter.js";
 import { GLOBAL_BLOCK_KEYS, STAGE_BLOCK_KEYS } from "./modules/scripts/script-keys.js";
 import { getScriptBlock, listScriptBlocks, renderAllPendingBlocks, renderScriptBlock, upsertScriptBlock } from "./modules/scripts/script.service.js";
 import { listRolePermissions } from "./modules/roles/role-policy.js";
+import { OPENAI_REALTIME_VOICES, getVoiceSettings, saveVoiceSettings } from "./modules/voice/voice-settings.service.js";
+import { isElevenLabsConfigured } from "./modules/voice/elevenlabs.service.js";
 import { smsAdapter } from "./modules/sms/sms.adapter.js";
 import { checkOpenAiStatus, getVoiceProviderStatus, synthesizeSpeech, transcribeAudioBase64 } from "./modules/voice/openai-audio.service.js";
 import { finishVoiceSession, getVoiceRuntimeConfig, originateCustomerAsteriskCall, processVoiceTurn, runFailedOutboundFollowUp, startVoiceSession } from "./modules/voice/voice-orchestrator.service.js";
@@ -179,6 +181,36 @@ export async function buildApp() {
   });
 
   app.get("/voice/config", getVoiceRuntimeConfig);
+
+  // Selector de voz (feature aditiva). GET expone la voz efectiva + opciones;
+  // PUT persiste la eleccion (ProviderConfig). Requiere sesion; escribir queda
+  // limitado a ADMIN/SUPERVISOR.
+  app.get("/voice/settings", { preHandler: [(app as any).authenticate] }, async () => {
+    return {
+      settings: await getVoiceSettings(),
+      options: {
+        tts: ["openai", "elevenlabs"],
+        openaiVoices: OPENAI_REALTIME_VOICES,
+        elevenlabsConfigured: isElevenLabsConfigured()
+      }
+    };
+  });
+  app.put("/voice/settings", { preHandler: [(app as any).authenticate] }, async (request: any) => {
+    const role = request.user?.role;
+    if (role !== "ADMIN" && role !== "SUPERVISOR") throw new HttpError(403, "No autorizado");
+    const body = z
+      .object({
+        tts: z.enum(["openai", "elevenlabs"]).optional(),
+        openaiVoice: z.string().min(1).optional(),
+        openaiVoiceId: z.string().trim().nullable().optional(),
+        elevenVoiceId: z.string().min(1).optional(),
+        elevenModel: z.string().min(1).optional(),
+        speed: z.coerce.number().min(0.25).max(1.5).optional()
+      })
+      .parse(request.body);
+    const settings = await saveVoiceSettings(body);
+    return { settings };
+  });
   app.get("/voice/sessions", async () =>
     prisma.voiceSession.findMany({
       orderBy: { startedAt: "desc" },

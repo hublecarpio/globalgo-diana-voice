@@ -11,24 +11,38 @@ export function isElevenLabsConfigured(): boolean {
   return Boolean(env.ELEVENLABS_API_KEY?.trim());
 }
 
+export interface ElevenLabsOptions {
+  // Override de la voz/modelo (selector del dashboard). Si se omite, se usan los
+  // defaults de env -> comportamiento previo intacto.
+  voiceId?: string;
+  model?: string;
+}
+
 /**
  * Sintetiza `text` con ElevenLabs y devuelve PCM16 LE mono 8kHz (o null si falla /
  * se aborta / no esta configurada). `signal` permite cancelar en barge-in.
+ * `opts` permite inyectar una voz/modelo por sesion (selector de voz).
  */
-export async function synthesizeElevenLabs(text: string, signal?: AbortSignal): Promise<Buffer | null> {
+export async function synthesizeElevenLabs(
+  text: string,
+  signal?: AbortSignal,
+  opts?: ElevenLabsOptions
+): Promise<Buffer | null> {
   const apiKey = env.ELEVENLABS_API_KEY?.trim();
   if (!apiKey) return null;
   const trimmed = text.trim();
   if (!trimmed) return null;
 
-  const url = `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(env.ELEVENLABS_VOICE_ID)}?output_format=ulaw_8000`;
+  const voiceId = opts?.voiceId?.trim() || env.ELEVENLABS_VOICE_ID;
+  const model = opts?.model?.trim() || env.ELEVENLABS_MODEL;
+  const url = `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=ulaw_8000`;
   try {
     const response = await fetch(url, {
       method: "POST",
       headers: { "xi-api-key": apiKey, "content-type": "application/json", accept: "audio/basic" },
       body: JSON.stringify({
         text: trimmed,
-        model_id: env.ELEVENLABS_MODEL,
+        model_id: model,
         // Ajustes conservadores para cobranza (voz estable, natural).
         voice_settings: { stability: 0.5, similarity_boost: 0.75 }
       }),

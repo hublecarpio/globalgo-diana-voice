@@ -12,6 +12,7 @@ import {
   Headphones,
   Home,
   MessageSquare,
+  Mic,
   Phone,
   Plus,
   PlayCircle,
@@ -40,7 +41,7 @@ import AnalyticsView from "./AnalyticsView";
 const apiBase = import.meta.env.VITE_API_URL ?? "http://localhost:3000";
 const useStaticDemo = staticDemoEnabled();
 
-type View = "dashboard" | "analytics" | "demo" | "voice" | "customers" | "campaigns" | "dialer" | "callcenter" | "calls" | "promises" | "escalations" | "scripts" | "quality" | "debug" | "settings";
+type View = "dashboard" | "analytics" | "demo" | "voice" | "voicecfg" | "customers" | "campaigns" | "dialer" | "callcenter" | "calls" | "promises" | "escalations" | "scripts" | "quality" | "debug" | "settings";
 type Row = Record<string, any>;
 type GroupCount<T extends string> = { _count: number } & Record<T, string | number | null>;
 type Summary = {
@@ -153,6 +154,7 @@ const navItems: Array<{ view: View; label: string; icon: typeof Home }> = [
   { view: "promises", label: "Promesas", icon: Wallet },
   { view: "escalations", label: "Derivaciones", icon: Headphones },
   { view: "scripts", label: "Guiones", icon: FileText },
+  { view: "voicecfg", label: "Voz", icon: Mic },
   { view: "settings", label: "Configuracion", icon: Settings }
 ];
 
@@ -200,10 +202,23 @@ function dateTimeLabel(value?: string | null) {
   return new Date(value).toLocaleString("es-PE", { dateStyle: "short", timeStyle: "short" });
 }
 
+// Bearer del JWT guardado en el login (localStorage "diana-session"). Las rutas
+// protegidas (settings de voz, operadores) lo exigen; las publicas lo ignoran.
+function authHeaders(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem("diana-session");
+    if (!raw) return {};
+    const token = JSON.parse(raw)?.token;
+    return token ? { authorization: `Bearer ${token}` } : {};
+  } catch {
+    return {};
+  }
+}
+
 async function getJson<T>(path: string, fallback: T): Promise<T> {
   if (useStaticDemo) return (await staticGet(path)) as T ?? fallback;
   try {
-    const response = await fetch(`${apiBase}${path}`);
+    const response = await fetch(`${apiBase}${path}`, { headers: authHeaders() });
     if (!response.ok) return fallback;
     return await response.json();
   } catch {
@@ -216,7 +231,7 @@ async function postJson<T>(path: string, payload: unknown, fallback: T): Promise
   try {
     const response = await fetch(`${apiBase}${path}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...authHeaders() },
       body: JSON.stringify(payload)
     });
     if (!response.ok) {
@@ -234,10 +249,28 @@ async function patchJson<T>(path: string, payload: unknown, fallback: T): Promis
   try {
     const response = await fetch(`${apiBase}${path}`, {
       method: "PATCH",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...authHeaders() },
       body: JSON.stringify(payload ?? {})
     });
     if (!response.ok) return fallback;
+    return await response.json();
+  } catch {
+    return fallback;
+  }
+}
+
+async function putJson<T>(path: string, payload: unknown, fallback: T): Promise<T> {
+  if (useStaticDemo) return (await staticPatch(path, payload)) as T ?? fallback;
+  try {
+    const response = await fetch(`${apiBase}${path}`, {
+      method: "PUT",
+      headers: { "content-type": "application/json", ...authHeaders() },
+      body: JSON.stringify(payload ?? {})
+    });
+    if (!response.ok) {
+      const errorBody = await response.json().catch(() => ({}));
+      return { error: true, status: response.status, message: errorBody.message ?? response.statusText } as T;
+    }
     return await response.json();
   } catch {
     return fallback;
@@ -1335,6 +1368,119 @@ function LoginView({ onLogin }: { onLogin: (session: Session) => void }) {
   );
 }
 
+// Selector de voz: elige proveedor (voz-a-voz OpenAI o texto->ElevenLabs) y la
+// voz concreta. Aplica a las llamadas NUEVAS (se resuelve al iniciar la sesion).
+type VoiceSettings = {
+  tts: "openai" | "elevenlabs";
+  openaiVoice: string;
+  openaiVoiceId: string | null;
+  elevenVoiceId: string;
+  elevenModel: string;
+  speed: number;
+};
+type VoiceOptions = { tts: string[]; openaiVoices: string[]; elevenlabsConfigured: boolean };
+
+function VoiceSettingsView({ session }: { session: Session | null }) {
+  const canEdit = session?.user.role === "ADMIN" || session?.user.role === "SUPERVISOR";
+  const [settings, setSettings] = React.useState<VoiceSettings | null>(null);
+  const [options, setOptions] = React.useState<VoiceOptions | null>(null);
+  const [saving, setSaving] = React.useState(false);
+  const [message, setMessage] = React.useState<{ ok: boolean; text: string } | null>(null);
+
+  React.useEffect(() => {
+    getJson<{ settings: VoiceSettings; options: VoiceOptions } | null>("/voice/settings", null).then((data) => {
+      if (data && (data as any).settings) {
+        setSettings((data as any).settings);
+        setOptions((data as any).options);
+      }
+    });
+  }, []);
+
+  function set<K extends keyof VoiceSettings>(key: K, value: VoiceSettings[K]) {
+    setSettings((prev) => (prev ? { ...prev, [key]: value } : prev));
+    setMessage(null);
+  }
+
+  async function save() {
+    if (!settings) return;
+    setSaving(true);
+    setMessage(null);
+    const result = await putJson<any>("/voice/settings", settings, null);
+    setSaving(false);
+    if (result?.error) {
+      setMessage({ ok: false, text: result.status === 403 ? "Solo un administrador puede cambiar la voz." : (result.message ?? "No se pudo guardar.") });
+      return;
+    }
+    if (result?.settings) setSettings(result.settings);
+    setMessage({ ok: true, text: "Voz guardada. Aplica a las llamadas nuevas." });
+  }
+
+  if (!settings || !options) {
+    return (
+      <main className="content">
+        <section className="panel fullPanel"><div className="panelHeader"><h2>Voz del agente</h2></div><p className="muted">Cargando configuracion de voz...</p></section>
+      </main>
+    );
+  }
+
+  const elevenDisabled = !options.elevenlabsConfigured;
+
+  return (
+    <main className="content">
+      <section className="panel fullPanel">
+        <div className="panelHeader">
+          <div><h2>Voz del agente</h2><p className="muted">Elige el proveedor y la voz. Se aplica a las llamadas nuevas.</p></div>
+          <Mic size={18} />
+        </div>
+        <div className="formGrid">
+          <label>Proveedor de voz
+            <select value={settings.tts} disabled={!canEdit} onChange={(e) => set("tts", e.target.value as VoiceSettings["tts"])}>
+              <option value="openai">OpenAI (voz-a-voz nativa)</option>
+              <option value="elevenlabs" disabled={elevenDisabled}>ElevenLabs {elevenDisabled ? "(sin API key)" : "(texto -> voz custom)"}</option>
+            </select>
+          </label>
+          <label>Velocidad ({settings.speed.toFixed(2)}x)
+            <input type="range" min={0.25} max={1.5} step={0.05} value={settings.speed} disabled={!canEdit} onChange={(e) => set("speed", Number(e.target.value))} />
+          </label>
+        </div>
+
+        {settings.tts === "openai" ? (
+          <div className="formGrid">
+            <label>Voz OpenAI
+              <select value={settings.openaiVoiceId ? "__custom__" : settings.openaiVoice} disabled={!canEdit} onChange={(e) => { if (e.target.value === "__custom__") { set("openaiVoiceId", ""); } else { set("openaiVoiceId", null); set("openaiVoice", e.target.value); } }}>
+                {options.openaiVoices.map((v) => <option key={v} value={v}>{v}</option>)}
+                <option value="__custom__">Voz custom por ID...</option>
+              </select>
+            </label>
+            {settings.openaiVoiceId !== null && (
+              <label>ID de voz custom
+                <input value={settings.openaiVoiceId} disabled={!canEdit} placeholder="voice id" onChange={(e) => set("openaiVoiceId", e.target.value)} />
+              </label>
+            )}
+          </div>
+        ) : (
+          <div className="formGrid">
+            <label>Voz ElevenLabs (voice_id)
+              <input value={settings.elevenVoiceId} disabled={!canEdit} placeholder="voice_id de ElevenLabs" onChange={(e) => set("elevenVoiceId", e.target.value)} />
+            </label>
+            <label>Modelo ElevenLabs
+              <input value={settings.elevenModel} disabled={!canEdit} placeholder="eleven_flash_v2_5" onChange={(e) => set("elevenModel", e.target.value)} />
+            </label>
+          </div>
+        )}
+
+        <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 16 }}>
+          <button className="primaryButton" type="button" onClick={save} disabled={!canEdit || saving}>
+            <Save size={16} /> {saving ? "Guardando..." : "Guardar voz"}
+          </button>
+          {!canEdit && <span className="muted">Solo ADMIN o SUPERVISOR pueden cambiar la voz.</span>}
+          {message && <span className={message.ok ? "pill stage1" : "pill stage4"}>{message.text}</span>}
+        </div>
+      </section>
+    </main>
+  );
+}
+
 function App() {
   const [session, setSession] = React.useState<Session | null>(() => {
     const raw = localStorage.getItem("diana-session");
@@ -1508,6 +1654,7 @@ function App() {
         {view === "customers" && <CustomersView customers={customers} asteriskStatus={asteriskStatus} select={setSelected} refresh={refresh} setActiveCustomerId={setSelectedCustomerId} selectedCustomerIds={selectedCustomerIds} setSelectedCustomerIds={setSelectedCustomerIds} openCampaigns={() => setView("campaigns")} />}
         {view === "campaigns" && <CampaignsView campaigns={campaigns} customers={customers} selectedCustomerIds={selectedCustomerIds} setSelectedCustomerIds={setSelectedCustomerIds} select={setSelected} refresh={refresh} openOperation={() => setView("dialer")} />}
         {view === "dialer" && <DialerView campaigns={campaigns} dialerQueue={dialerQueue} actionResult={dialerActionResult} running={runningCampaignId} runNext={runCampaignNext} runBatch={runCampaignBatch} select={setSelected} />}
+        {view === "voicecfg" && <VoiceSettingsView session={session} />}
         {view === "callcenter" && <CallCenterView />}
         {view === "calls" && <CallsView calls={calls} select={setSelected} />}
         {view === "promises" && <PromisesView promises={promises} select={setSelected} refresh={refresh} />}

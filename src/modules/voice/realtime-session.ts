@@ -27,6 +27,7 @@ import { closeSession as closeListenSession, tapInbound, tapOutbound } from "./l
 import { SessionRecorder } from "./voice-recording.js";
 import { RealtimeFlowRouter, buildFlowSessionConfig, createRealtimeFlowRouter, isFlowMode } from "./realtime-router.js";
 import { isElevenLabsConfigured, synthesizeElevenLabs } from "./elevenlabs.service.js";
+import { getVoiceSettings, type ResolvedVoiceSettings } from "./voice-settings.service.js";
 
 const FRAME_AUDIO = 0x10;
 const SILENCE_ULAW_BYTE = 0xff;
@@ -220,18 +221,20 @@ function decodeRealtimeAudio(deltaBase64: string) {
   return ulawToPcm16(audio);
 }
 
-export function buildRealtimeVoiceConfig(): string | { id: string } {
-  const customVoiceId = env.OPENAI_REALTIME_VOICE_ID?.trim();
-  return customVoiceId ? { id: customVoiceId } : env.OPENAI_REALTIME_VOICE;
+export function buildRealtimeVoiceConfig(settings?: ResolvedVoiceSettings | null): string | { id: string } {
+  // Override por-sesion (selector de voz); fallback a env = comportamiento previo.
+  const customVoiceId = (settings?.openaiVoiceId ?? env.OPENAI_REALTIME_VOICE_ID)?.trim();
+  const builtin = settings?.openaiVoice ?? env.OPENAI_REALTIME_VOICE;
+  return customVoiceId ? { id: customVoiceId } : builtin;
 }
 
-export function buildRealtimeOutputAudioConfig() {
+export function buildRealtimeOutputAudioConfig(settings?: ResolvedVoiceSettings | null) {
   return {
     format: env.VOICE_REALTIME_OUTPUT_FORMAT === "pcm16"
       ? { type: "audio/pcm", rate: env.VOICE_REALTIME_PCM_SAMPLE_RATE }
       : { type: "audio/pcmu" },
-    voice: buildRealtimeVoiceConfig(),
-    speed: env.OPENAI_REALTIME_SPEED
+    voice: buildRealtimeVoiceConfig(settings),
+    speed: settings?.speed ?? env.OPENAI_REALTIME_SPEED
   };
 }
 
@@ -276,7 +279,12 @@ export class RealtimeCallSession {
   // el modelo produce TEXTO y ElevenLabs lo habla (voz custom). No afecta flow ni
   // el voice-to-voice nativo (default). epoch/abort para descartar TTS obsoleto en
   // barge-in.
-  private readonly externalTts = !this.flowMode && env.VOICE_REALTIME_TTS === "elevenlabs" && isElevenLabsConfigured();
+  // Se inicializa con el default de env y se refina en start() con la voz elegida
+  // en el dashboard (DB). No es readonly: el valor efectivo se resuelve por-sesion
+  // ANTES de configure()/del primer turno.
+  private externalTts = !this.flowMode && env.VOICE_REALTIME_TTS === "elevenlabs" && isElevenLabsConfigured();
+  // Voz resuelta (DB sobre env) para esta sesion. Null hasta start().
+  private voiceSettings: ResolvedVoiceSettings | null = null;
   private ttsEpoch = 0;
   private ttsAbort: AbortController | null = null;
   private flowRouter: RealtimeFlowRouter | null = null;
@@ -347,6 +355,10 @@ export class RealtimeCallSession {
 
   async start(): Promise<boolean> {
     this.session = await loadRealtimeSession(this.sessionId);
+    // Voz elegida en el dashboard (DB sobre env). Resuelta una vez por sesion,
+    // antes de abrir el WS -> configure() ya usa la voz correcta. Nunca lanza.
+    this.voiceSettings = await getVoiceSettings();
+    this.externalTts = !this.flowMode && this.voiceSettings.tts === "elevenlabs" && isElevenLabsConfigured();
     // La sesion pudo descartarse (TTL/originate fallido) mientras cargaba la DB:
     // sin este guard se abriria un WS a OpenAI que nadie cerraria jamas.
     if (this.closed) return false;
@@ -469,7 +481,7 @@ export class RealtimeCallSession {
         instructions: buildRealtimeInstructions(this.session),
         audio: {
           input: audioInput,
-          output: buildRealtimeOutputAudioConfig()
+          output: buildRealtimeOutputAudioConfig(this.voiceSettings)
         },
         tools: realtimeToolDefinitions(),
         tool_choice: "auto"
@@ -581,7 +593,10 @@ export class RealtimeCallSession {
     const controller = new AbortController();
     this.ttsAbort = controller;
     const startedAt = this.turnStartedAt;
-    const pcm = await synthesizeElevenLabs(text, controller.signal);
+    const pcm = await synthesizeElevenLabs(text, controller.signal, {
+      voiceId: this.voiceSettings?.elevenVoiceId,
+      model: this.voiceSettings?.elevenModel
+    });
     if (!pcm || epoch !== this.ttsEpoch || this.closed) return; // barge-in / superado / cerrado
     if (this.awaitingFirstAudioDelta && startedAt) {
       this.ttfbSamplesMs.push(Date.now() - startedAt);
