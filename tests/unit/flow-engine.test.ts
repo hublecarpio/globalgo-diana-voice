@@ -344,16 +344,27 @@ describe("FlowEngine — interrupciones globales", () => {
     expect(r.state).toBe("FIN");
   });
 
-  it("25. HOSTIL: cierre respetuoso, registro de perfil y cuelga sin escalar", () => {
+  it("25. HOSTIL (post-validación): de-escala, registra perfil y SIGUE (NO cuelga)", () => {
     const e = engine(2);
     validar(e);
     const r = e.onIntent(i("HOSTIL"));
-    expect(r.actions[0].type).toBe("speakText");
+    expect(r.actions[0].type).toBe("speakText"); // de-escalación hablada
     const reg = r.actions.find((a) => a.type === "tool") as Extract<FlowAction, { type: "tool" }>;
     expect(reg.name).toBe("register_non_payment_reason");
     expect(reg.args.profile).toBe("HOSTIL");
-    expect(hasHangup(r.actions)).toBe(true);
-    expect(r.state).toBe("FIN");
+    expect(hasHangup(r.actions)).toBe(false); // cobranza: DIANA NO cuelga
+    expect(r.state).not.toBe("FIN");
+    expect(r.state).toBe("SABES_PAGAR"); // sigue gestionando el pago
+  });
+
+  it("25b. HOSTIL (pre-validación): de-escala SIN revelar deuda, vuelve a identidad, NO cuelga", () => {
+    const e = engine(1); // sin validar identidad todavía
+    const r = e.onIntent(i("HOSTIL"));
+    expect(r.actions[0].type).toBe("speakText");
+    // no revela deuda (no register_non_payment_reason ni bloques de mora) y no cuelga
+    expect(toolNames(r.actions)).toEqual([]);
+    expect(hasHangup(r.actions)).toBe(false);
+    expect(r.state).toBe("VALIDACION");
   });
 
   it("26. FRECUENCIA_OTRA: refuerza pago semanal y sigue en la misma etapa", () => {

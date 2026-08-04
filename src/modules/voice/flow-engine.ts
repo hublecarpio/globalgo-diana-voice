@@ -75,6 +75,9 @@ const TEXTS = {
   votoGenerico: "Mira, te voy a ser honesta. En el sistema veo que en otras ocasiones hemos coordinado pagos que no se han concretado. No me hagas quedar mal con mi jefa, te estoy dando un voto de confianza. ¿Me prometes que esta vez sí vas a cumplir?",
   votoGastado: "Mira, la vez pasada ya coordinamos un pago con un voto de confianza y no se concretó. Esta vez no puedo registrar otro compromiso por teléfono, voy a coordinar para que un asesor del equipo te contacte y lo vean juntos.",
   hostilCierre: "Entiendo, no te quito más tiempo. Que tengas buen día.",
+  // Cobranza: ante hostilidad NO se cuelga; se de-escala y se sigue conversando.
+  hostilInsiste: "Te entiendo, y de verdad no quiero incomodarte. Estoy para ayudarte a resolver esto de la mejor manera. Veámoslo juntos: ¿qué día podrías ponerte al día con tu cuota?",
+  hostilPreValidacion: "Te entiendo, y no busco incomodarte. Solo necesito confirmar que hablo con la persona correcta para poder ayudarte. ¿Me confirmas tu fecha de nacimiento, por favor?",
   humanoDerivo: "Claro, sin problema. Voy a coordinar para que un asesor del equipo te llame.",
   cierreSinAcuerdo: "Te entiendo, pero necesito que dejemos algo concreto hoy para que esto no siga creciendo. ¿Qué día y qué monto puedes pagar?",
   agendaJefe: "Perfecto. Dime, ¿qué día y a qué hora te acomoda? ¿Y prefieres que sea en tu casa, en nuestras oficinas o por teléfono?",
@@ -460,6 +463,10 @@ export class FlowEngine implements FlowEngineApi {
             ],
             "FIN"
           );
+        case "HOSTIL":
+          // Cobranza: NO se cuelga. Pre-validación: de-escala SIN revelar deuda y
+          // vuelve a pedir identidad. El cliente cuelga solo si no quiere seguir.
+          return this.go([speak(TEXTS.hostilPreValidacion)], "VALIDACION");
         default:
           break;
       }
@@ -486,14 +493,16 @@ export class FlowEngine implements FlowEngineApi {
           "FIN"
         );
       case "HOSTIL":
-        // Cierre respetuoso corto + registrar perfil; sin escalamiento inmediato (no reintentar hoy lo maneja el sistema).
+        // Cobranza: DIANA NO cuelga ante hostilidad. De-escala, registra el perfil
+        // (auditoría) y sigue intentando resolver el pago; si el cliente no quiere
+        // seguir, cuelga él mismo. Los cierres legítimos se conservan aparte
+        // (NO_LLAMAR → do_not_call, HUMANO → derivar, éxito → finalizar).
         return this.go(
           [
-            speak(TEXTS.hostilCierre),
-            tool("register_non_payment_reason", { reason: "Cliente hostil, niega o agrede", profile: "HOSTIL" }),
-            HANGUP
+            speak(TEXTS.hostilInsiste),
+            tool("register_non_payment_reason", { reason: "Cliente hostil/molesto (se sigue gestionando)", profile: "HOSTIL" })
           ],
-          "FIN"
+          "SABES_PAGAR"
         );
       case "FRECUENCIA_OTRA":
         return this.stay([play("g.frecuencia")]);
