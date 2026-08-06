@@ -75,6 +75,12 @@ export async function buildApp() {
 
   app.setErrorHandler((error, _request, reply) => {
     if (error instanceof HttpError) return reply.status(error.statusCode).send({ message: error.message });
+    // Errores de @fastify/jwt (token ausente/invalido/expirado) traen statusCode 401:
+    // respetarlo en vez de degradarlos a 500.
+    const statusCode = (error as any)?.statusCode;
+    if (typeof statusCode === "number" && statusCode >= 400 && statusCode < 500) {
+      return reply.status(statusCode).send({ message: error.message });
+    }
     app.log.error(error);
     return reply.status(500).send({
       message: "Internal server error",
