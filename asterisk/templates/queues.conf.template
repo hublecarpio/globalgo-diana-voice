@@ -1,14 +1,21 @@
 [general]
-; Persistencia de miembros no necesaria: el miembro se define estatico aqui.
+; Membresia DINAMICA (multioperador): los operadores entran/salen de la cola en
+; runtime via AMI QueueAdd/QueueRemove al hacer login/logout desde el dashboard.
+; No se declara ningun miembro estatico aqui.
 persistentmembers=no
 autofill=yes
 shared_lastcall=no
 
-; Cola de cobranza DIANA (Fase A2). Los clientes que contestan una campana bulk
-; entran aqui via [diana-queue] y quedan EN ESPERA CON MUSICA (musicclass=default)
-; hasta que el operador humano quede libre. El operador es externo: entra como
-; MIEMBRO de la cola por un canal Local que lo marca por el trunk
-; ([diana-agent-dial] -> PJSIP/${TRANSFER_NUMBER}@${ASTERISK_TRUNK_ENDPOINT}).
+; Cola de cobranza DIANA. Los clientes que contestan una campana bulk entran via
+; [diana-queue] y quedan EN ESPERA CON MUSICA (musicclass=default) hasta que un
+; operador libre atienda. Cada operador es externo: entra como MIEMBRO por un
+; canal Local que lo marca por el trunk (Local/<telefono>@diana-agent-dial ->
+; PJSIP/<telefono>@${ASTERISK_TRUNK_ENDPOINT}), agregado dinamicamente via AMI.
+; strategy=leastrecent reparte entre los operadores conectados.
+;
+; Sin operadores conectados la cola queda vacia: [diana-queue] cae por el
+; Goto(diana-transfer) del dialplan y marca al TRANSFER_NUMBER como respaldo
+; (comportamiento mono-operador previo, ahora solo como fallback).
 [diana-cobranza]
 strategy=leastrecent
 musicclass=default
@@ -18,4 +25,3 @@ wrapuptime=5
 ringinuse=no
 joinempty=no
 leavewhenempty=strict
-member => Local/${TRANSFER_NUMBER}@diana-agent-dial/n

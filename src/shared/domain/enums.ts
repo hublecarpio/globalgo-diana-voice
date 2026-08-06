@@ -3,7 +3,8 @@ export enum UserRole {
   COBRANZA = "COBRANZA",
   SUPERVISOR = "SUPERVISOR",
   QA = "QA",
-  SOLO_LECTURA = "SOLO_LECTURA"
+  SOLO_LECTURA = "SOLO_LECTURA",
+  OPERADOR = "OPERADOR"
 }
 
 export enum CampaignStatus {

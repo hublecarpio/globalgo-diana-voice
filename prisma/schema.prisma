@@ -13,6 +13,7 @@ enum UserRole {
   SUPERVISOR
   QA
   SOLO_LECTURA
+  OPERADOR
 }
 
 enum CampaignStatus {
@@ -609,8 +610,12 @@ model QualityReview {
 model Agent {
   id            String         @id @default(uuid()) @db.Uuid
   userId        String         @unique @map("user_id") @db.Uuid
-  sipEndpoint   String         @unique @map("sip_endpoint")
-  sipPassword   String         @map("sip_password")
+  // Operador por TELEFONO (call center multioperador): la cola lo marca por el
+  // trunk via Local/<phone>@diana-agent-dial. sipEndpoint/sipPassword quedan
+  // opcionales (softphone WebRTC es la via alternativa, aun no usada).
+  phoneNumber   String?        @unique @map("phone_number")
+  sipEndpoint   String?        @unique @map("sip_endpoint")
+  sipPassword   String?        @map("sip_password")
   maxConcurrent Int            @default(1) @map("max_concurrent")
   active        Boolean        @default(true)
   createdAt     DateTime       @default(now()) @map("created_at")

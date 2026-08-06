@@ -41,7 +41,7 @@ import AnalyticsView from "./AnalyticsView";
 const apiBase = import.meta.env.VITE_API_URL ?? "http://localhost:3000";
 const useStaticDemo = staticDemoEnabled();
 
-type View = "dashboard" | "analytics" | "demo" | "voice" | "voicecfg" | "customers" | "campaigns" | "dialer" | "callcenter" | "calls" | "promises" | "escalations" | "scripts" | "quality" | "debug" | "settings";
+type View = "dashboard" | "analytics" | "demo" | "voice" | "voicecfg" | "customers" | "campaigns" | "dialer" | "callcenter" | "calls" | "promises" | "escalations" | "scripts" | "quality" | "debug" | "settings" | "operators" | "agentme";
 type Row = Record<string, any>;
 type GroupCount<T extends string> = { _count: number } & Record<T, string | number | null>;
 type Summary = {
@@ -143,20 +143,32 @@ const emptyCustomerForm: CustomerForm = {
   askedIfRobot: false
 };
 
-const navItems: Array<{ view: View; label: string; icon: typeof Home }> = [
+// `roles` opcional: si esta, el item solo se muestra a esos roles. Sin `roles` =
+// visible para todos (comportamiento previo). `hideFor` lo oculta a esos roles.
+const navItems: Array<{ view: View; label: string; icon: typeof Home; roles?: string[]; hideFor?: string[] }> = [
+  { view: "agentme", label: "Mi central", icon: Headphones, roles: ["OPERADOR"] },
   { view: "dashboard", label: "Dashboard", icon: Home },
-  { view: "analytics", label: "Analítica", icon: BarChart3 },
-  { view: "customers", label: "Clientes", icon: Users },
-  { view: "campaigns", label: "Campañas", icon: Megaphone },
-  { view: "dialer", label: "Cola de llamadas", icon: Phone },
-  { view: "callcenter", label: "Call Center", icon: Radio },
-  { view: "calls", label: "Llamadas", icon: Phone },
-  { view: "promises", label: "Promesas", icon: Wallet },
-  { view: "escalations", label: "Derivaciones", icon: Headphones },
-  { view: "scripts", label: "Guiones", icon: FileText },
-  { view: "voicecfg", label: "Voz", icon: Mic },
-  { view: "settings", label: "Configuracion", icon: Settings }
+  { view: "analytics", label: "Analítica", icon: BarChart3, hideFor: ["OPERADOR"] },
+  { view: "customers", label: "Clientes", icon: Users, hideFor: ["OPERADOR"] },
+  { view: "campaigns", label: "Campañas", icon: Megaphone, hideFor: ["OPERADOR"] },
+  { view: "dialer", label: "Cola de llamadas", icon: Phone, hideFor: ["OPERADOR"] },
+  { view: "callcenter", label: "Call Center", icon: Radio, hideFor: ["OPERADOR"] },
+  { view: "calls", label: "Llamadas", icon: Phone, hideFor: ["OPERADOR"] },
+  { view: "promises", label: "Promesas", icon: Wallet, hideFor: ["OPERADOR"] },
+  { view: "escalations", label: "Derivaciones", icon: Headphones, hideFor: ["OPERADOR"] },
+  { view: "scripts", label: "Guiones", icon: FileText, hideFor: ["OPERADOR"] },
+  { view: "operators", label: "Operadores", icon: UserCheck, roles: ["ADMIN"] },
+  { view: "voicecfg", label: "Voz", icon: Mic, hideFor: ["OPERADOR"] },
+  { view: "settings", label: "Configuracion", icon: Settings, hideFor: ["OPERADOR"] }
 ];
+
+function visibleNavItems(role: string | undefined) {
+  return navItems.filter((item) => {
+    if (item.roles && (!role || !item.roles.includes(role))) return false;
+    if (item.hideFor && role && item.hideFor.includes(role)) return false;
+    return true;
+  });
+}
 
 const months = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct"];
 const lineSeries = [
@@ -1481,6 +1493,146 @@ function VoiceSettingsView({ session }: { session: Session | null }) {
   );
 }
 
+// --- Operadores del call center (multioperador) -------------------------------
+type Operator = {
+  id: string;
+  name: string;
+  email: string;
+  active: boolean;
+  phoneNumber: string | null;
+  agentActive: boolean;
+  presence: "READY" | "PAUSED" | "LOGGED_OUT";
+  pauseReason: string | null;
+  since: string | null;
+};
+
+function presencePill(state: Operator["presence"]) {
+  if (state === "READY") return <span className="pill stage1">Conectado</span>;
+  if (state === "PAUSED") return <span className="pill stage3">En pausa</span>;
+  return <span className="pill stage4">Desconectado</span>;
+}
+
+// Vista de administracion (solo ADMIN): alta y gestion de operadores.
+function OperatorsView() {
+  const [operators, setOperators] = React.useState<Operator[]>([]);
+  const [form, setForm] = React.useState({ name: "", email: "", password: "", phoneNumber: "" });
+  const [busy, setBusy] = React.useState(false);
+  const [message, setMessage] = React.useState<{ ok: boolean; text: string } | null>(null);
+
+  async function load() {
+    const data = await getJson<Operator[]>("/operators", []);
+    setOperators(Array.isArray(data) ? data : []);
+  }
+  React.useEffect(() => { load(); }, []);
+
+  async function create() {
+    if (!form.name || !form.email || !form.password || !form.phoneNumber) {
+      setMessage({ ok: false, text: "Completa nombre, email, contraseña y teléfono." });
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    const result = await postJson<any>("/operators", form, null);
+    setBusy(false);
+    if (result?.error) {
+      setMessage({ ok: false, text: result.message ?? "No se pudo crear el operador." });
+      return;
+    }
+    setForm({ name: "", email: "", password: "", phoneNumber: "" });
+    setMessage({ ok: true, text: "Operador creado." });
+    load();
+  }
+
+  async function toggleActive(op: Operator) {
+    const result = await patchJson<any>(`/operators/${op.id}`, { active: !op.active }, null);
+    if (result && !result.error) load();
+  }
+
+  return (
+    <main className="content">
+      <section className="panel fullPanel">
+        <div className="panelHeader"><div><h2>Operadores</h2><p className="muted">Crea usuarios operador con su teléfono. Cada uno recibe llamadas de la cola cuando se conecta.</p></div><UserCheck size={18} /></div>
+        <div className="formGrid">
+          <label>Nombre<input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="Nombre del operador" /></label>
+          <label>Email<input value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} placeholder="operador@globalgo.local" /></label>
+          <label>Contraseña<input type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} placeholder="mínimo 6 caracteres" /></label>
+          <label>Teléfono<input value={form.phoneNumber} onChange={(e) => setForm({ ...form, phoneNumber: e.target.value })} placeholder="51999888777" /></label>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 12 }}>
+          <button className="primaryButton" type="button" onClick={create} disabled={busy}><Plus size={16} /> {busy ? "Creando..." : "Crear operador"}</button>
+          {message && <span className={message.ok ? "pill stage1" : "pill stage4"}>{message.text}</span>}
+        </div>
+      </section>
+
+      <section className="panel fullPanel tablePanel">
+        <div className="panelHeader"><h2>Operadores registrados</h2><button className="ghostButton" type="button" onClick={load}><RefreshCw size={15} /> Refrescar</button></div>
+        <table className="dataTable">
+          <thead><tr><th>Nombre</th><th>Email</th><th>Teléfono</th><th>Estado</th><th>Cuenta</th><th></th></tr></thead>
+          <tbody>
+            {operators.length === 0 && <tr><td colSpan={6} className="muted">Aún no hay operadores. Crea el primero arriba.</td></tr>}
+            {operators.map((op) => (
+              <tr key={op.id}>
+                <td>{op.name}</td>
+                <td>{op.email}</td>
+                <td>{op.phoneNumber ?? "—"}</td>
+                <td>{presencePill(op.presence)}</td>
+                <td>{op.active ? <span className="pill stage1">Activa</span> : <span className="pill stage4">Inactiva</span>}</td>
+                <td><button className="ghostButton" type="button" onClick={() => toggleActive(op)}>{op.active ? "Desactivar" : "Activar"}</button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </section>
+    </main>
+  );
+}
+
+// Vista del propio operador (rol OPERADOR): conectar/pausar/desconectar de la cola.
+function AgentMeView() {
+  const [me, setMe] = React.useState<Operator | null>(null);
+  const [busy, setBusy] = React.useState(false);
+  const [note, setNote] = React.useState<string>("");
+
+  async function load() {
+    const data = await getJson<any>("/agents/me", null);
+    if (data && !data.error) setMe(data);
+  }
+  React.useEffect(() => { load(); }, []);
+
+  async function setState(state: "READY" | "PAUSED" | "LOGGED_OUT") {
+    setBusy(true);
+    const result = await postJson<any>("/agents/me/presence", { state }, null);
+    setBusy(false);
+    if (result?.error) { setNote(result.message ?? "No se pudo cambiar el estado."); return; }
+    setNote(result?.ami ? `Cola: ${result.ami}` : "");
+    load();
+  }
+
+  return (
+    <main className="content">
+      <section className="panel fullPanel">
+        <div className="panelHeader"><div><h2>Mi central</h2><p className="muted">Conéctate para recibir las llamadas que reparte la cola.</p></div><Headphones size={18} /></div>
+        {!me ? (
+          <p className="muted">Tu usuario no tiene teléfono de operador configurado. Pídele al administrador que te dé de alta.</p>
+        ) : (
+          <>
+            <div className="formGrid">
+              <label>Estado actual<div style={{ paddingTop: 6 }}>{presencePill(me.presence)}</div></label>
+              <label>Tu teléfono<input value={me.phoneNumber ?? "—"} readOnly /></label>
+            </div>
+            <div style={{ display: "flex", gap: 10, marginTop: 16, flexWrap: "wrap" }}>
+              <button className="primaryButton" type="button" disabled={busy || me.presence === "READY"} onClick={() => setState("READY")}><PlayCircle size={16} /> Conectarme</button>
+              <button className="ghostButton" type="button" disabled={busy || me.presence !== "READY"} onClick={() => setState("PAUSED")}><Clock size={16} /> Pausa</button>
+              <button className="ghostButton" type="button" disabled={busy || me.presence === "LOGGED_OUT"} onClick={() => setState("LOGGED_OUT")}><X size={16} /> Desconectarme</button>
+            </div>
+            {note && <p className="muted" style={{ marginTop: 12 }}>{note}</p>}
+          </>
+        )}
+      </section>
+    </main>
+  );
+}
+
 function App() {
   const [session, setSession] = React.useState<Session | null>(() => {
     const raw = localStorage.getItem("diana-session");
@@ -1488,6 +1640,12 @@ function App() {
   });
   const [view, setView] = React.useState<View>("customers");
   const [summary, setSummary] = React.useState<Summary>({});
+  // Si el rol no puede ver la vista actual (p.ej. un OPERADOR entra en "customers"),
+  // lo llevamos a la primera vista permitida (para el operador, "Mi central").
+  React.useEffect(() => {
+    const nav = visibleNavItems(session?.user.role);
+    if (session && nav.length && !nav.some((n) => n.view === view)) setView(nav[0].view);
+  }, [session, view]);
   const [customers, setCustomers] = React.useState<Row[]>([]);
   const [campaigns, setCampaigns] = React.useState<Row[]>([]);
   const [calls, setCalls] = React.useState<Row[]>([]);
@@ -1642,7 +1800,7 @@ function App() {
     <main className="appShell">
       <aside className="sidebar">
         <div className="brand"><span className="mk"><img src={logo} alt="Global Go" /></span><div><strong>DIANA</strong><small>Global Go</small></div></div>
-        <nav>{navItems.map((item) => { const Icon = item.icon; return <button key={item.view} className={view === item.view ? "active" : ""} onClick={() => { setView(item.view); setSelected(null); }} type="button"><Icon size={18} /> {item.label}</button>; })}</nav>
+        <nav>{visibleNavItems(session?.user.role).map((item) => { const Icon = item.icon; return <button key={item.view} className={view === item.view ? "active" : ""} onClick={() => { setView(item.view); setSelected(null); }} type="button"><Icon size={18} /> {item.label}</button>; })}</nav>
         <div className="sideFooter"><Headphones size={18} /><div><strong>Supervisor</strong><small>cola humana activa</small></div></div>
       </aside>
       <section className="content">
@@ -1655,6 +1813,8 @@ function App() {
         {view === "campaigns" && <CampaignsView campaigns={campaigns} customers={customers} selectedCustomerIds={selectedCustomerIds} setSelectedCustomerIds={setSelectedCustomerIds} select={setSelected} refresh={refresh} openOperation={() => setView("dialer")} />}
         {view === "dialer" && <DialerView campaigns={campaigns} dialerQueue={dialerQueue} actionResult={dialerActionResult} running={runningCampaignId} runNext={runCampaignNext} runBatch={runCampaignBatch} select={setSelected} />}
         {view === "voicecfg" && <VoiceSettingsView session={session} />}
+        {view === "operators" && <OperatorsView />}
+        {view === "agentme" && <AgentMeView />}
         {view === "callcenter" && <CallCenterView />}
         {view === "calls" && <CallsView calls={calls} select={setSelected} />}
         {view === "promises" && <PromisesView promises={promises} select={setSelected} refresh={refresh} />}

@@ -434,3 +434,71 @@ export async function redirectSessionToTarget(sessionId: string, target: Redirec
 export async function redirectSessionToOperator(sessionId: string): Promise<TransferResult> {
   return redirectSessionToTarget(sessionId, { kind: "external", number: env.TRANSFER_NUMBER });
 }
+
+// --- Membresia dinamica de la cola (call center multioperador) ----------------
+// El operador es un miembro por telefono: la cola marca Local/<phone>@diana-agent-dial
+// que sale por el trunk. Login -> QueueAdd, logout -> QueueRemove, pausa -> QueuePause.
+// Las acciones QueueAdd/QueueRemove/QueuePause ya estan permitidas por AMI (clase agent).
+
+export type QueueActionResult = { ok: boolean; message: string };
+
+/** Interfaz de miembro de cola para un operador identificado por telefono. */
+export function buildAgentQueueInterface(phoneNumber: string): string {
+  return `Local/${phoneNumber}@diana-agent-dial/n`;
+}
+
+async function runQueueAction(
+  action: Record<string, string | number | boolean | undefined>,
+  mockMessage: string
+): Promise<QueueActionResult> {
+  if (env.ASTERISK_AMI_MODE === "mock") return { ok: true, message: mockMessage };
+  const socket = await connectAmi();
+  try {
+    writeAmiAction(socket, { ...action, ActionID: `${action.Action}-${randomUUID()}` });
+    const response = await readAmiResponse(socket, 6_000);
+    const ok = response.response?.toLowerCase() === "success";
+    return { ok, message: response.message ?? (ok ? `${action.Action} ok` : `${action.Action} rechazado`) };
+  } finally {
+    closeAmiSocket(socket);
+  }
+}
+
+/** Agrega (o reactiva) al operador como miembro de la cola. */
+export async function queueAddMember(
+  queue: string,
+  phoneNumber: string,
+  opts?: { memberName?: string; paused?: boolean }
+): Promise<QueueActionResult> {
+  return runQueueAction(
+    {
+      Action: "QueueAdd",
+      Queue: queue,
+      Interface: buildAgentQueueInterface(phoneNumber),
+      MemberName: opts?.memberName ?? phoneNumber,
+      Paused: opts?.paused ? "true" : "false",
+      StateInterface: buildAgentQueueInterface(phoneNumber)
+    },
+    `QueueAdd simulado (${phoneNumber} -> ${queue})`
+  );
+}
+
+/** Quita al operador de la cola (logout). */
+export async function queueRemoveMember(queue: string, phoneNumber: string): Promise<QueueActionResult> {
+  return runQueueAction(
+    { Action: "QueueRemove", Queue: queue, Interface: buildAgentQueueInterface(phoneNumber) },
+    `QueueRemove simulado (${phoneNumber} <- ${queue})`
+  );
+}
+
+/** Pausa/reactiva al operador sin sacarlo de la cola (descanso, wrap-up). */
+export async function queuePause(
+  queue: string,
+  phoneNumber: string,
+  paused: boolean,
+  reason?: string
+): Promise<QueueActionResult> {
+  return runQueueAction(
+    { Action: "QueuePause", Queue: queue, Interface: buildAgentQueueInterface(phoneNumber), Paused: paused ? "true" : "false", Reason: reason },
+    `QueuePause simulado (${phoneNumber}=${paused})`
+  );
+}

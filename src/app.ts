@@ -25,7 +25,8 @@ import { queryExternalPortfolio } from "./modules/portfolio/external-portfolio.s
 import { retellAdapter } from "./modules/retell/retell.adapter.js";
 import { GLOBAL_BLOCK_KEYS, STAGE_BLOCK_KEYS } from "./modules/scripts/script-keys.js";
 import { getScriptBlock, listScriptBlocks, renderAllPendingBlocks, renderScriptBlock, upsertScriptBlock } from "./modules/scripts/script.service.js";
-import { listRolePermissions } from "./modules/roles/role-policy.js";
+import { can, type Permission, listRolePermissions } from "./modules/roles/role-policy.js";
+import { OperatorError, createOperator, getOwnPresence, listOperators, setPresence, updateOperator } from "./modules/operators/operators.service.js";
 import { OPENAI_REALTIME_VOICES, getVoiceSettings, saveVoiceSettings } from "./modules/voice/voice-settings.service.js";
 import { isElevenLabsConfigured } from "./modules/voice/elevenlabs.service.js";
 import { smsAdapter } from "./modules/sms/sms.adapter.js";
@@ -34,7 +35,7 @@ import { finishVoiceSession, getVoiceRuntimeConfig, originateCustomerAsteriskCal
 import { LISTEN_HEADER, subscribe as subscribeListen } from "./modules/voice/live-listen.js";
 import { listSessionRecordings, openRecordingStream, readRecording, toMp3 } from "./modules/voice/recordings.service.js";
 import { whatsappAdapter } from "./modules/whatsapp/whatsapp.adapter.js";
-import { CallStatus, WhatsappTemplate } from "./shared/domain/enums.js";
+import { CallStatus, UserRole, WhatsappTemplate } from "./shared/domain/enums.js";
 import { HttpError } from "./shared/errors/http-error.js";
 import { registerTraceMiddleware } from "./shared/middleware/trace.js";
 import { maskDni, maskPhone } from "./shared/utils/masking.js";
@@ -83,6 +84,16 @@ export async function buildApp() {
 
   app.decorate("authenticate", async (request: any) => request.jwtVerify());
 
+  // Autorizacion por rol: verifica el JWT y exige el permiso `permission` segun la
+  // matriz de roles (role-policy). Devuelve un preHandler para usar en las rutas.
+  app.decorate("authorize", (permission: Permission) => async (request: any) => {
+    await request.jwtVerify();
+    const role = request.user?.role as UserRole | undefined;
+    if (!role || !Object.values(UserRole).includes(role) || !can(role, permission)) {
+      throw new HttpError(403, "No autorizado");
+    }
+  });
+
   app.post("/auth/login", async (request, reply) => {
     const body = z.object({ email: z.string().email(), password: z.string().min(1) }).parse(request.body);
     const user = await prisma.user.findUnique({ where: { email: body.email } });
@@ -100,6 +111,58 @@ export async function buildApp() {
   app.get("/roles/permissions", async () => {
     const seeded = await prisma.rolePermission.findMany({ orderBy: [{ role: "asc" }, { permission: "asc" }] });
     return { matrix: listRolePermissions(), seeded };
+  });
+
+  // --- Operadores del call center (multioperador) --------------------------------
+  // Gestion: solo ADMIN (permiso operators:manage). Presencia: el propio operador.
+  const wrapOperator = async (fn: () => Promise<any>) => {
+    try {
+      return await fn();
+    } catch (error) {
+      if (error instanceof OperatorError) throw new HttpError(error.status, error.message);
+      throw error;
+    }
+  };
+
+  app.get("/operators", { preHandler: [(app as any).authorize("operators:manage")] }, async () =>
+    wrapOperator(() => listOperators())
+  );
+
+  app.post("/operators", { preHandler: [(app as any).authorize("operators:manage")] }, async (request) => {
+    const body = z
+      .object({
+        name: z.string().min(1),
+        email: z.string().email(),
+        password: z.string().min(6),
+        phoneNumber: z.string().min(6)
+      })
+      .parse(request.body);
+    return wrapOperator(() => createOperator(body));
+  });
+
+  app.patch("/operators/:id", { preHandler: [(app as any).authorize("operators:manage")] }, async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const body = z
+      .object({
+        name: z.string().min(1).optional(),
+        password: z.string().min(6).optional(),
+        phoneNumber: z.string().min(6).optional(),
+        active: z.boolean().optional()
+      })
+      .parse(request.body);
+    return wrapOperator(() => updateOperator(id, body));
+  });
+
+  // Presencia del propio operador (login / pausa / logout de la cola).
+  app.get("/agents/me", { preHandler: [(app as any).authenticate] }, async (request: any) =>
+    wrapOperator(() => getOwnPresence(request.user.sub))
+  );
+
+  app.post("/agents/me/presence", { preHandler: [(app as any).authenticate] }, async (request: any) => {
+    const body = z
+      .object({ state: z.enum(["READY", "PAUSED", "LOGGED_OUT"]), reason: z.string().optional() })
+      .parse(request.body);
+    return wrapOperator(() => setPresence(request.user.sub, body.state, body.reason));
   });
 
   app.get("/telephony/accounts", async () => prisma.telephonyAccount.findMany({ orderBy: { createdAt: "desc" } }));

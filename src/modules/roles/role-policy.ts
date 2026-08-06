@@ -14,7 +14,8 @@ export const permissions = {
   settingsManage: "settings:manage",
   voiceOperate: "voice:operate",
   voiceConfigure: "voice:configure",
-  rolesRead: "roles:read"
+  rolesRead: "roles:read",
+  operatorsManage: "operators:manage"
 } as const;
 
 export type Permission = (typeof permissions)[keyof typeof permissions];
@@ -33,7 +34,8 @@ const descriptions: Record<Permission, string> = {
   [permissions.settingsManage]: "Administrar feriados, canales y reglas operativas.",
   [permissions.voiceOperate]: "Operar sesiones de voz, AudioSocket y simulador DIANA.",
   [permissions.voiceConfigure]: "Configurar Asterisk, proveedores STT/LLM/TTS y secretos.",
-  [permissions.rolesRead]: "Consultar matriz de roles y permisos."
+  [permissions.rolesRead]: "Consultar matriz de roles y permisos.",
+  [permissions.operatorsManage]: "Crear, activar y administrar operadores del call center."
 };
 
 export const rolePermissionMatrix: Record<UserRole, Permission[]> = {
@@ -73,6 +75,13 @@ export const rolePermissionMatrix: Record<UserRole, Permission[]> = {
     permissions.customersRead,
     permissions.callsRead,
     permissions.rolesRead
+  ],
+  // Operador de call center: atiende llamadas de la cola. Ve el panel y su propio
+  // estado; gestiona su presencia (login/pausa). No administra nada mas.
+  [UserRole.OPERADOR]: [
+    permissions.dashboardRead,
+    permissions.callsRead,
+    permissions.voiceOperate
   ]
 };
 
