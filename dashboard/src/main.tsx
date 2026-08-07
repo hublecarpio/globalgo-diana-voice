@@ -151,15 +151,15 @@ const navItems: Array<{ view: View; label: string; icon: typeof Home; roles?: st
   { view: "analytics", label: "Analítica", icon: BarChart3, hideFor: ["OPERADOR"] },
   { view: "customers", label: "Clientes", icon: Users, hideFor: ["OPERADOR"] },
   { view: "campaigns", label: "Campañas", icon: Megaphone, hideFor: ["OPERADOR"] },
-  { view: "dialer", label: "Cola de llamadas", icon: Phone, hideFor: ["OPERADOR"] },
+  { view: "dialer", label: "Cobranza automática", icon: Phone, hideFor: ["OPERADOR"] },
   { view: "callcenter", label: "Call Center", icon: Radio, hideFor: ["OPERADOR"] },
-  { view: "calls", label: "Llamadas", icon: Phone, hideFor: ["OPERADOR"] },
+  { view: "calls", label: "Historial", icon: Phone, hideFor: ["OPERADOR"] },
   { view: "promises", label: "Promesas", icon: Wallet, hideFor: ["OPERADOR"] },
   { view: "escalations", label: "Derivaciones", icon: Headphones, hideFor: ["OPERADOR"] },
   { view: "scripts", label: "Guiones", icon: FileText, hideFor: ["OPERADOR"] },
   { view: "operators", label: "Operadores", icon: UserCheck, roles: ["ADMIN"] },
-  { view: "voicecfg", label: "Voz", icon: Mic, hideFor: ["OPERADOR"] },
-  { view: "settings", label: "Configuracion", icon: Settings, hideFor: ["OPERADOR"] }
+  { view: "voicecfg", label: "Voz", icon: Mic, roles: ["ADMIN", "SUPERVISOR"] },
+  { view: "settings", label: "Configuración", icon: Settings, hideFor: ["OPERADOR"] }
 ];
 
 function visibleNavItems(role: string | undefined) {
@@ -169,6 +169,33 @@ function visibleNavItems(role: string | undefined) {
     return true;
   });
 }
+
+// Rutas reales por seccion: cada vista tiene su URL (/callcenter, /clientes, ...).
+// El nginx sirve index.html para rutas desconocidas (SPA fallback).
+const viewPaths: Record<View, string> = {
+  dashboard: "/",
+  analytics: "/analitica",
+  demo: "/demo",
+  voice: "/voz-demo",
+  voicecfg: "/voz",
+  customers: "/clientes",
+  campaigns: "/campanas",
+  dialer: "/cobranza",
+  callcenter: "/callcenter",
+  calls: "/historial",
+  promises: "/promesas",
+  escalations: "/derivaciones",
+  scripts: "/guiones",
+  quality: "/calidad",
+  debug: "/debug",
+  settings: "/configuracion",
+  operators: "/operadores",
+  agentme: "/mi-central"
+};
+const pathToView = (path: string): View | null => {
+  const entry = (Object.entries(viewPaths) as Array<[View, string]>).find(([, p]) => p === path);
+  return entry ? entry[0] : null;
+};
 
 const months = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct"];
 const lineSeries = [
@@ -1638,8 +1665,18 @@ function App() {
     const raw = localStorage.getItem("diana-session");
     return raw ? JSON.parse(raw) as Session : null;
   });
-  const [view, setView] = React.useState<View>("customers");
+  const [view, setView] = React.useState<View>(() => pathToView(window.location.pathname) ?? "dashboard");
   const [summary, setSummary] = React.useState<Summary>({});
+  // Rutas reales: la URL refleja la vista, y Atras/Adelante del navegador funcionan.
+  React.useEffect(() => {
+    const path = viewPaths[view] ?? "/";
+    if (window.location.pathname !== path) window.history.pushState({}, "", path);
+  }, [view]);
+  React.useEffect(() => {
+    const onPop = () => setView(pathToView(window.location.pathname) ?? "dashboard");
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
   // Si el rol no puede ver la vista actual (p.ej. un OPERADOR entra en "customers"),
   // lo llevamos a la primera vista permitida (para el operador, "Mi central").
   React.useEffect(() => {

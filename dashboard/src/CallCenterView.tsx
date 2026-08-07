@@ -1,38 +1,54 @@
 import React from "react";
 import {
-  AlertTriangle,
   Headphones,
   Megaphone,
   Phone,
-  PhoneForwarded,
+  Plus,
   Radio,
   RefreshCw,
-  Square
+  Search,
+  Square,
+  UserCheck,
+  Users
 } from "lucide-react";
 
 const apiBase = import.meta.env.VITE_API_URL ?? "http://localhost:3000";
-const DEFAULT_OPERATOR = "51992544801";
 
-type CampaignItemStatus = "QUEUED" | "RINGING" | "ANSWERED_TRANSFERRED" | "CANCELLED" | "NO_ANSWER" | "FAILED";
-type CampaignItem = { phone: string; status: CampaignItemStatus; sessionId?: string };
-type Campaign = { id: string; name?: string; operatorNumber?: string; items: CampaignItem[] };
+type Customer = { id: string; fullName: string; totalOverdueAmount?: string | number; delinquencyStage?: number; phonePrimary?: string; doNotCall?: boolean; askedIfRobot?: boolean };
+type Operator = { id: string; name: string; phoneNumber: string | null; presence?: string; agentActive?: boolean };
+type DispatchLead = { customerId?: string; sessionId: string | null; name: string; phone: string; error?: string | null; status?: string };
+type DispatchResult = { groupId: string; name: string | null; operators: Array<{ id: string; name: string; phoneNumber: string | null; connected: boolean; detail: string }>; leads: DispatchLead[] };
 type ListenStatus = "conectando" | "reproduciendo" | "finalizada" | "error";
 type ListenState = { sessionId: string; status: ListenStatus; sampleRate: number; detail?: string };
 
-const statusMeta: Record<CampaignItemStatus, { label: string; className: string }> = {
-  QUEUED: { label: "En cola", className: "stage2" },
-  RINGING: { label: "Timbrando", className: "stage3" },
-  ANSWERED_TRANSFERRED: { label: "Contesto | Transferida", className: "stage1" },
-  CANCELLED: { label: "Cancelada", className: "ccNeutral" },
-  NO_ANSWER: { label: "No contesta", className: "ccNeutral" },
-  FAILED: { label: "Fallida", className: "stage4" }
-};
+function authHeaders(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem("diana-session");
+    if (!raw) return {};
+    const token = JSON.parse(raw)?.token;
+    return token ? { authorization: `Bearer ${token}` } : {};
+  } catch {
+    return {};
+  }
+}
 
-const TERMINAL_STATUSES: CampaignItemStatus[] = ["ANSWERED_TRANSFERRED", "CANCELLED", "NO_ANSWER", "FAILED"];
+function sessionRole(): string | undefined {
+  try {
+    const raw = localStorage.getItem("diana-session");
+    return raw ? JSON.parse(raw)?.user?.role : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function money(value: string | number | undefined): string {
+  const n = Number(value ?? 0);
+  return `S/ ${n.toLocaleString("es-PE", { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`;
+}
 
 async function ccGet<T>(path: string): Promise<T | null> {
   try {
-    const response = await fetch(`${apiBase}${path}`);
+    const response = await fetch(`${apiBase}${path}`, { headers: authHeaders() });
     if (!response.ok) return null;
     return await response.json();
   } catch {
@@ -44,7 +60,7 @@ async function ccPost<T>(path: string, payload: unknown): Promise<{ data?: T; er
   try {
     const response = await fetch(`${apiBase}${path}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...authHeaders() },
       body: JSON.stringify(payload)
     });
     if (!response.ok) {
@@ -55,6 +71,14 @@ async function ccPost<T>(path: string, payload: unknown): Promise<{ data?: T; er
   } catch {
     return { error: "No se pudo contactar al API." };
   }
+}
+
+function liveStatusMeta(status?: string): { label: string; className: string } {
+  const s = (status ?? "").toUpperCase();
+  if (s === "ACTIVE") return { label: "En llamada", className: "stage3" };
+  if (s.includes("TRANSFER")) return { label: "Transferida a operador", className: "stage1" };
+  if (s === "COMPLETED" || s === "ENDED" || s === "FINISHED") return { label: "Finalizada", className: "ccNeutral" };
+  return { label: status ?? "—", className: "stage2" };
 }
 
 function listenWsUrl(sessionId: string): string {
@@ -201,233 +225,230 @@ function ListenButton({ sessionId, listen, start, stop }: { sessionId: string; l
 }
 
 export default function CallCenterView() {
-  const [phonesText, setPhonesText] = React.useState("");
-  const [operatorNumber, setOperatorNumber] = React.useState(DEFAULT_OPERATOR);
-  const [campaignName, setCampaignName] = React.useState(`Call Center ${new Date().toLocaleDateString("es-PE")}`);
+  const role = sessionRole();
+  const canCreateOperator = role === "ADMIN";
+
+  const [customers, setCustomers] = React.useState<Customer[]>([]);
+  const [operators, setOperators] = React.useState<Operator[]>([]);
+  const [search, setSearch] = React.useState("");
+  const [selectedLeads, setSelectedLeads] = React.useState<Set<string>>(new Set());
+  const [selectedOps, setSelectedOps] = React.useState<Set<string>>(new Set());
+  const [campaignName, setCampaignName] = React.useState(`Cobranza ${new Date().toLocaleDateString("es-PE")}`);
+
   const [launching, setLaunching] = React.useState(false);
-  const [campaignMessage, setCampaignMessage] = React.useState("");
-  const [campaignId, setCampaignId] = React.useState("");
-  const [campaign, setCampaign] = React.useState<Campaign | null>(null);
-  const [pollError, setPollError] = React.useState(false);
+  const [message, setMessage] = React.useState<{ ok: boolean; text: string } | null>(null);
+  const [dispatch, setDispatch] = React.useState<DispatchResult | null>(null);
+  const [live, setLive] = React.useState<DispatchLead[]>([]);
+  const [done, setDone] = React.useState(false);
 
-  const [testPhone, setTestPhone] = React.useState("");
-  const [testOperator, setTestOperator] = React.useState(DEFAULT_OPERATOR);
-  const [testing, setTesting] = React.useState(false);
-  const [testMessage, setTestMessage] = React.useState("");
-  const [testSessionId, setTestSessionId] = React.useState("");
-
-  const [manualSessionId, setManualSessionId] = React.useState("");
+  // Alta rapida de operador (solo ADMIN).
+  const [showCreate, setShowCreate] = React.useState(false);
+  const [newOp, setNewOp] = React.useState({ name: "", email: "", password: "", phoneNumber: "" });
+  const [creating, setCreating] = React.useState(false);
 
   const { listen, start, stop } = useLiveListener();
 
-  const phones = phonesText
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
+  async function loadCustomers() {
+    const data = await ccGet<Customer[]>("/customers");
+    setCustomers(Array.isArray(data) ? data : []);
+  }
+  async function loadOperators() {
+    const data = await ccGet<Operator[]>("/callcenter/operators");
+    setOperators(Array.isArray(data) ? data : []);
+  }
+  React.useEffect(() => { loadCustomers(); loadOperators(); }, []);
 
-  const campaignDone = !!campaign?.items?.length && campaign.items.every((item) => TERMINAL_STATUSES.includes(item.status));
+  const filtered = customers.filter((c) => {
+    const q = search.trim().toLowerCase();
+    if (!q) return true;
+    return c.fullName?.toLowerCase().includes(q) || String(c.phonePrimary ?? "").includes(q);
+  });
 
-  React.useEffect(() => {
-    if (!campaignId || campaignDone) return;
-    let cancelled = false;
-    async function poll() {
-      const data = await ccGet<Campaign>(`/callcenter/campaigns/${encodeURIComponent(campaignId)}`);
-      if (cancelled) return;
-      if (data) {
-        setCampaign(data);
-        setPollError(false);
-      } else {
-        setPollError(true);
-      }
-    }
-    void poll();
-    const interval = window.setInterval(() => void poll(), 2000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(interval);
-    };
-  }, [campaignId, campaignDone]);
+  function toggleLead(id: string, blocked: boolean) {
+    if (blocked) return;
+    setSelectedLeads((prev) => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n; });
+    setMessage(null);
+  }
+  function toggleOp(id: string) {
+    setSelectedOps((prev) => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n; });
+  }
 
-  async function launchCampaign(event: React.FormEvent) {
-    event.preventDefault();
-    if (!phones.length) {
-      setCampaignMessage("Ingresa al menos un numero (uno por linea).");
+  async function createOperator() {
+    if (!newOp.name || !newOp.email || !newOp.password || !newOp.phoneNumber) {
+      setMessage({ ok: false, text: "Completa nombre, email, contraseña y teléfono del operador." });
       return;
     }
+    setCreating(true);
+    const result = await ccPost<any>("/operators", newOp);
+    setCreating(false);
+    if (result.error) { setMessage({ ok: false, text: result.error }); return; }
+    setNewOp({ name: "", email: "", password: "", phoneNumber: "" });
+    setShowCreate(false);
+    await loadOperators();
+    if (result.data?.id) setSelectedOps((prev) => new Set(prev).add(result.data.id));
+  }
+
+  async function launch() {
+    if (selectedLeads.size === 0) { setMessage({ ok: false, text: "Elige al menos un cliente para llamar." }); return; }
     setLaunching(true);
-    setCampaignMessage("");
-    const result = await ccPost<{ id: string }>("/callcenter/campaigns", {
-      phones,
-      operatorNumber: operatorNumber.trim() || undefined,
+    setMessage(null);
+    const result = await ccPost<DispatchResult>("/callcenter/dispatch", {
+      customerIds: [...selectedLeads],
+      operatorIds: [...selectedOps],
       name: campaignName.trim() || undefined
     });
     setLaunching(false);
-    if (!result.data?.id) {
-      setCampaignMessage(`No se pudo lanzar la campaña. ${result.error ?? ""}`.trim());
-      return;
-    }
-    setCampaign(null);
-    setPollError(false);
-    setCampaignId(result.data.id);
-    setCampaignMessage(`Campaña lanzada (${phones.length} numeros). Siguiendo estado en vivo.`);
+    if (result.error || !result.data?.groupId) { setMessage({ ok: false, text: result.error ?? "No se pudo lanzar." }); return; }
+    setDispatch(result.data);
+    setLive(result.data.leads);
+    setDone(false);
+    const connected = result.data.operators.filter((o) => o.connected).length;
+    setMessage({ ok: true, text: `Campaña lanzada: ${result.data.leads.length} llamada(s), ${connected} operador(es) en cola.` });
   }
 
-  async function runTestBridge(event: React.FormEvent) {
-    event.preventDefault();
-    if (!testPhone.trim()) {
-      setTestMessage("Ingresa el numero a llamar.");
-      return;
+  // Poll de estado en vivo.
+  React.useEffect(() => {
+    if (!dispatch?.groupId || done) return;
+    let cancelled = false;
+    async function poll() {
+      const data = await ccGet<{ done: boolean; leads: DispatchLead[] }>(`/callcenter/dispatch/${encodeURIComponent(dispatch!.groupId)}`);
+      if (cancelled || !data) return;
+      setDone(Boolean(data.done));
+      if (data.leads?.length) {
+        // fusiona estado en vivo por sessionId sobre los leads del lanzamiento
+        setLive((prev) => prev.map((l) => {
+          const upd = data.leads.find((x) => x.sessionId && x.sessionId === l.sessionId);
+          return upd ? { ...l, status: upd.status } : l;
+        }));
+      }
     }
-    setTesting(true);
-    setTestMessage("");
-    setTestSessionId("");
-    const result = await ccPost<{ sessionId: string }>("/callcenter/test-bridge", {
-      phone: testPhone.trim(),
-      operatorNumber: testOperator.trim() || undefined
-    });
-    setTesting(false);
-    if (!result.data?.sessionId) {
-      setTestMessage(`No se pudo iniciar el puenteo. ${result.error ?? ""}`.trim());
-      return;
-    }
-    setTestSessionId(result.data.sessionId);
-    setTestMessage(`Sesion de puenteo creada: ${result.data.sessionId}`);
-  }
+    void poll();
+    const t = window.setInterval(() => void poll(), 2500);
+    return () => { cancelled = true; window.clearInterval(t); };
+  }, [dispatch?.groupId, done]);
 
-  const items = campaign?.items ?? [];
-  const answered = items.filter((item) => item.status === "ANSWERED_TRANSFERRED").length;
+  const selectedOpList = operators.filter((o) => selectedOps.has(o.id));
 
   return (
     <section className="pageGrid callCenterPage">
       <section className="panel fullPanel t-cian">
         <div className="panelHeader">
-          <div><h2>Campaña bulk de marcado</h2><p className="muted">Marca a toda la lista en paralelo y puentea al primero que conteste.</p></div>
-          <span className="ccOperatorBadge"><PhoneForwarded size={15} /> Operador: {operatorNumber || DEFAULT_OPERATOR}</span>
+          <div><h2>Call Center</h2><p className="muted">Elige a quién llamar y quién atiende. DIANA llama; el que contesta pasa a la cola y se reparte entre los operadores.</p></div>
+          <Radio size={18} />
         </div>
-        <p className="scriptNotice"><AlertTriangle size={15} /> El primero que conteste será transferido al operador; el resto se cancela.</p>
-        <form className="formGrid ccCampaignForm" onSubmit={launchCampaign}>
-          <label className="span2 ccPhonesField">Numeros a marcar (uno por linea)
-            <textarea
-              value={phonesText}
-              rows={7}
-              placeholder={"51999888777\n51988777666\n51977666555"}
-              onChange={(event) => setPhonesText(event.target.value)}
-            />
-            <small className="muted">{phones.length} numero{phones.length === 1 ? "" : "s"} detectado{phones.length === 1 ? "" : "s"}</small>
-          </label>
-          <label>Nombre de campaña
-            <input value={campaignName} onChange={(event) => setCampaignName(event.target.value)} placeholder="Campaña call center" />
-          </label>
-          <label>Numero del operador
-            <input value={operatorNumber} onChange={(event) => setOperatorNumber(event.target.value)} placeholder={DEFAULT_OPERATOR} />
-          </label>
-          <div className="formActions">
-            <button className="primaryButton" type="submit" disabled={launching || !phones.length}>
-              <Megaphone size={16} /> {launching ? "Lanzando" : "Lanzar campaña"}
-            </button>
+
+        {/* Paso 1: leads */}
+        <div className="ccStep">
+          <div className="ccStepHead"><span className="ccStepNum">1</span><strong>¿A quién llamar?</strong><span className="muted">{selectedLeads.size} seleccionado{selectedLeads.size === 1 ? "" : "s"}</span></div>
+          <div className="ccSearch"><Search size={15} /><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Buscar cliente por nombre o teléfono..." /></div>
+          <div className="ccPickList">
+            {filtered.length === 0 && <p className="muted" style={{ padding: 12 }}>No hay clientes. Impórtalos en la sección Clientes.</p>}
+            {filtered.map((c) => {
+              const blocked = Boolean(c.doNotCall || c.askedIfRobot);
+              const checked = selectedLeads.has(c.id);
+              return (
+                <label key={c.id} className={`ccPickRow ${checked ? "on" : ""} ${blocked ? "off" : ""}`}>
+                  <input type="checkbox" checked={checked} disabled={blocked} onChange={() => toggleLead(c.id, blocked)} />
+                  <span className="ccPickName">{c.fullName}</span>
+                  <span className="muted">{money(c.totalOverdueAmount)}</span>
+                  <span className="pill stage2">Tramo {c.delinquencyStage ?? "-"}</span>
+                  <span className="muted">{c.phonePrimary}</span>
+                  {blocked && <span className="pill stage4">No llamar</span>}
+                </label>
+              );
+            })}
           </div>
-        </form>
-        {campaignMessage && <p className={campaignMessage.startsWith("No se") || campaignMessage.startsWith("Ingresa") ? "formMessage bad" : "formMessage ok"}>{campaignMessage}</p>}
+        </div>
+
+        {/* Paso 2: operadores */}
+        <div className="ccStep">
+          <div className="ccStepHead"><span className="ccStepNum">2</span><strong>¿Quién atiende?</strong><span className="muted">{selectedOps.size} operador{selectedOps.size === 1 ? "" : "es"}</span></div>
+          <div className="ccOpsWrap">
+            {operators.length === 0 && <p className="muted">No hay operadores. {canCreateOperator ? "Crea uno abajo." : "Pídele al administrador que dé de alta operadores."}</p>}
+            {operators.map((o) => {
+              const checked = selectedOps.has(o.id);
+              return (
+                <label key={o.id} className={`ccOpChip ${checked ? "on" : ""}`}>
+                  <input type="checkbox" checked={checked} onChange={() => toggleOp(o.id)} />
+                  <UserCheck size={14} /> <span>{o.name}</span> <span className="muted">{o.phoneNumber ?? "sin teléfono"}</span>
+                </label>
+              );
+            })}
+          </div>
+          {canCreateOperator && (
+            showCreate ? (
+              <div className="ccCreateOp">
+                <div className="formGrid">
+                  <label>Nombre<input value={newOp.name} onChange={(e) => setNewOp({ ...newOp, name: e.target.value })} placeholder="Nombre" /></label>
+                  <label>Email<input value={newOp.email} onChange={(e) => setNewOp({ ...newOp, email: e.target.value })} placeholder="operador@globalgo.local" /></label>
+                  <label>Contraseña<input type="password" value={newOp.password} onChange={(e) => setNewOp({ ...newOp, password: e.target.value })} placeholder="mín. 6" /></label>
+                  <label>Teléfono<input value={newOp.phoneNumber} onChange={(e) => setNewOp({ ...newOp, phoneNumber: e.target.value })} placeholder="51999888777" /></label>
+                </div>
+                <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                  <button className="primaryButton" type="button" onClick={createOperator} disabled={creating}>{creating ? "Creando..." : "Guardar operador"}</button>
+                  <button className="ghostButton" type="button" onClick={() => setShowCreate(false)}>Cancelar</button>
+                </div>
+              </div>
+            ) : (
+              <button className="ghostButton" type="button" onClick={() => setShowCreate(true)}><Plus size={15} /> Crear operador</button>
+            )
+          )}
+        </div>
+
+        {/* Paso 3: lanzar */}
+        <div className="ccStep">
+          <div className="ccStepHead"><span className="ccStepNum">3</span><strong>Lanzar</strong></div>
+          <div className="formGrid">
+            <label className="span2">Nombre de campaña<input value={campaignName} onChange={(e) => setCampaignName(e.target.value)} placeholder="Cobranza del día" /></label>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 12, flexWrap: "wrap" }}>
+            <button className="primaryButton" type="button" onClick={launch} disabled={launching || selectedLeads.size === 0}>
+              <Megaphone size={16} /> {launching ? "Lanzando..." : `Lanzar campaña (${selectedLeads.size})`}
+            </button>
+            {selectedOpList.length > 0 && <span className="muted">Atienden: {selectedOpList.map((o) => o.name).join(", ")}</span>}
+            {message && <span className={message.ok ? "pill stage1" : "pill stage4"}>{message.text}</span>}
+          </div>
+        </div>
       </section>
 
-      {campaignId && (
+      {dispatch && (
         <section className="panel fullPanel t-cian">
           <div className="panelHeader">
-            <div>
-              <h2>Estado en vivo {campaign?.name ? `| ${campaign.name}` : ""}</h2>
-              <p className="muted">Campaña {campaignId} | operador {campaign?.operatorNumber ?? operatorNumber} | {answered > 0 ? `${answered} transferida${answered === 1 ? "" : "s"}` : "esperando respuesta"}</p>
-            </div>
-            <span className={`ccPollBadge ${campaignDone ? "done" : pollError ? "bad" : "live"}`}>
-              <RefreshCw size={14} /> {campaignDone ? "Campaña finalizada" : pollError ? "Sin respuesta del API" : "Actualizando cada 2s"}
-            </span>
+            <div><h2>Estado en vivo {dispatch.name ? `· ${dispatch.name}` : ""}</h2><p className="muted">{live.length} llamada(s) · operadores: {dispatch.operators.map((o) => `${o.name}${o.connected ? "" : " (no conectó)"}`).join(", ") || "ninguno (cae a operador de respaldo)"}</p></div>
+            <span className={`ccPollBadge ${done ? "done" : "live"}`}><RefreshCw size={14} /> {done ? "Finalizada" : "Actualizando cada 2.5s"}</span>
           </div>
-          {items.length === 0
-            ? <p className="emptyState">{pollError ? "No se pudo consultar la campaña. Verifica que el backend este activo." : "Cargando estado de la campaña..."}</p>
-            : (
-              <div className="tableScroll">
-                <table>
-                  <thead><tr><th>Numero</th><th>Estado</th><th>Sesion</th><th>Escucha</th></tr></thead>
-                  <tbody>
-                    {items.map((item) => {
-                      const meta = statusMeta[item.status] ?? { label: item.status, className: "ccNeutral" };
-                      return (
-                        <tr key={`${item.phone}-${item.sessionId ?? "s"}`}>
-                          <td><strong>{item.phone}</strong></td>
-                          <td><span className={`pill ${meta.className}`}>{meta.label}</span></td>
-                          <td>{item.sessionId ? <code className="ccSession">{item.sessionId}</code> : <span className="muted">-</span>}</td>
-                          <td>{item.sessionId
-                            ? <ListenButton sessionId={item.sessionId} listen={listen} start={start} stop={stop} />
-                            : <span className="muted">Sin sesion</span>}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
+          <div className="tableScroll">
+            <table>
+              <thead><tr><th>Cliente</th><th>Teléfono</th><th>Estado</th><th>Escucha</th></tr></thead>
+              <tbody>
+                {live.map((l, i) => {
+                  const meta = l.error ? { label: `Falló: ${l.error}`, className: "stage4" } : liveStatusMeta(l.status);
+                  return (
+                    <tr key={l.sessionId ?? `${l.customerId}-${i}`}>
+                      <td><strong>{l.name}</strong></td>
+                      <td>{l.phone}</td>
+                      <td><span className={`pill ${meta.className}`}>{meta.label}</span></td>
+                      <td>{l.sessionId ? <ListenButton sessionId={l.sessionId} listen={listen} start={start} stop={stop} /> : <span className="muted">—</span>}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         </section>
       )}
 
-      <section className="ccGrid fullPanel">
-        <section className="panel t-cian">
-          <div className="panelHeader"><div><h2>Prueba de puenteo</h2><p className="muted">Llama a un numero y puentealo directo al operador.</p></div></div>
-          <form className="formGrid ccTestForm" onSubmit={runTestBridge}>
-            <label>Numero a llamar
-              <input value={testPhone} onChange={(event) => setTestPhone(event.target.value)} placeholder="51999888777" />
-            </label>
-            <label>Numero del operador
-              <input value={testOperator} onChange={(event) => setTestOperator(event.target.value)} placeholder={DEFAULT_OPERATOR} />
-            </label>
-            <div className="formActions">
-              <button className="primaryButton" type="submit" disabled={testing || !testPhone.trim()}>
-                <Phone size={16} /> {testing ? "Marcando" : "Probar bridge"}
-              </button>
-            </div>
-          </form>
-          {testMessage && <p className={testMessage.startsWith("No se") || testMessage.startsWith("Ingresa") ? "formMessage bad" : "formMessage ok"}>{testMessage}</p>}
-          {testSessionId && (
-            <div className="ccSessionRow">
-              <div><strong>Sesion creada</strong><code className="ccSession">{testSessionId}</code></div>
-              <ListenButton sessionId={testSessionId} listen={listen} start={start} stop={stop} />
-            </div>
-          )}
-        </section>
-
-        <section className="panel t-cian">
-          <div className="panelHeader"><div><h2>Escucha manual</h2><p className="muted">Conecta a cualquier sesion activa por su identificador.</p></div></div>
-          <form
-            className="formGrid ccTestForm"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (manualSessionId.trim()) start(manualSessionId.trim());
-            }}
-          >
-            <label className="span2">Session ID
-              <input value={manualSessionId} onChange={(event) => setManualSessionId(event.target.value)} placeholder="sess_abc123" />
-            </label>
-            <div className="formActions">
-              <button className="primaryButton" type="submit" disabled={!manualSessionId.trim()}>
-                <Headphones size={16} /> Escuchar en vivo
-              </button>
-            </div>
-          </form>
-          <p className="muted ccHint">Audio PCM16 mono a {listen?.sampleRate ?? 8000} Hz via WebSocket, reproducido con Web Audio API.</p>
-        </section>
-      </section>
-
       {listen && (
         <section className={`listenBar fullPanel ${listen.status}`}>
-          <span className={`listenDot ${listen.status === "reproduciendo" ? "playing" : ""}`}>
-            <Radio size={16} />
-          </span>
+          <span className={`listenDot ${listen.status === "reproduciendo" ? "playing" : ""}`}><Radio size={16} /></span>
           <div>
             <strong>
-              {listen.status === "conectando" && "Conectando a la sesion..."}
-              {listen.status === "reproduciendo" && "Reproduciendo audio en vivo"}
+              {listen.status === "conectando" && "Conectando a la llamada..."}
+              {listen.status === "reproduciendo" && "Escuchando en vivo"}
               {listen.status === "finalizada" && "Escucha finalizada"}
               {listen.status === "error" && "Error de escucha"}
             </strong>
-            <small>Sesion {listen.sessionId} | {listen.sampleRate} Hz mono{listen.detail ? ` | ${listen.detail}` : ""}</small>
+            <small>{listen.detail ?? ""}</small>
           </div>
           {(listen.status === "conectando" || listen.status === "reproduciendo") && (
             <button className="ghostButton listenStop" type="button" onClick={stop}><Square size={15} /> Detener</button>

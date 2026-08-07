@@ -1596,6 +1596,73 @@ export async function buildApp() {
     return bridgeSingle(body);
   });
 
+  // Lista de operadores para el selector del Call Center (subconjunto no sensible).
+  // La pueden ver quienes lanzan campanas (calls:start), no solo el admin.
+  app.get("/callcenter/operators", { preHandler: [(app as any).authorize("calls:start")] }, async () =>
+    listOperators()
+  );
+
+  // Despacho coherente: elige LEADS (clientes) + OPERADORES creados y lanza en modo
+  // cola. Los operadores marcados entran a la cola (QueueAdd via presencia READY);
+  // DIANA marca a los leads y el que contesta se reparte entre esos operadores.
+  app.post("/callcenter/dispatch", { preHandler: [(app as any).authorize("calls:start")] }, async (request) => {
+    const body = z
+      .object({
+        customerIds: z.array(z.string().uuid()).min(1).max(20),
+        operatorIds: z.array(z.string().uuid()).max(20).default([]),
+        name: z.string().trim().optional()
+      })
+      .parse(request.body);
+
+    // 1) Conectar a los operadores elegidos (presencia READY -> QueueAdd).
+    const operators: Array<{ id: string; name: string; phoneNumber: string | null; connected: boolean; detail: string }> = [];
+    for (const operatorId of body.operatorIds) {
+      const op = await prisma.user.findUnique({ where: { id: operatorId }, include: { agent: true } });
+      if (!op || op.role !== "OPERADOR") { operators.push({ id: operatorId, name: "?", phoneNumber: null, connected: false, detail: "no es operador" }); continue; }
+      try {
+        const r = await setPresence(op.id, "READY");
+        operators.push({ id: op.id, name: op.name, phoneNumber: r.phoneNumber, connected: true, detail: r.ami });
+      } catch (error) {
+        const msg = error instanceof OperatorError ? error.message : "no se pudo conectar";
+        operators.push({ id: op.id, name: op.name, phoneNumber: op.agent?.phoneNumber ?? null, connected: false, detail: msg });
+      }
+    }
+
+    // 2) Marcar a los leads en modo cola (nadie se cuelga: entran en espera).
+    const { startBulkDial } = await import("./modules/voice/bulk-dialer.js");
+    const result = await startBulkDial({ customerIds: body.customerIds, mode: "queue", requestedBy: "callcenter-dispatch" });
+
+    // 3) Resolver nombres/telefonos de los leads para la tabla en vivo.
+    const customers = await prisma.customer.findMany({ where: { id: { in: body.customerIds } }, select: { id: true, fullName: true, phonePrimary: true } });
+    const byId = new Map(customers.map((c) => [c.id, c]));
+    const leads = [
+      ...result.originated.map((o) => ({ customerId: o.customerId, name: byId.get(o.customerId)?.fullName ?? "Cliente", phone: byId.get(o.customerId)?.phonePrimary ?? "", sessionId: o.sessionId, error: null as string | null })),
+      ...result.failed.map((f) => ({ customerId: f.customerId, name: byId.get(f.customerId)?.fullName ?? "Cliente", phone: byId.get(f.customerId)?.phonePrimary ?? "", sessionId: null as string | null, error: f.error }))
+    ];
+
+    return { groupId: result.groupId, name: body.name ?? null, operators, leads };
+  });
+
+  // Estado en vivo del despacho: estado por sesion de cada lead.
+  app.get("/callcenter/dispatch/:groupId", { preHandler: [(app as any).authenticate] }, async (request) => {
+    const { groupId } = z.object({ groupId: z.string().min(1) }).parse(request.params);
+    const { bulkGroupStatus } = await import("./modules/voice/bulk-dialer.js");
+    const status = await bulkGroupStatus(groupId);
+    if (!status) throw new HttpError(404, "Despacho no encontrado");
+    const sessions = status.sessions.length
+      ? await prisma.voiceSession.findMany({ where: { id: { in: status.sessions } }, include: { customer: true } })
+      : [];
+    const leads = sessions.map((s) => ({
+      sessionId: s.id,
+      name: s.customer?.fullName ?? "Cliente",
+      phone: s.customer?.phonePrimary ?? "",
+      status: s.status,
+      startedAt: s.startedAt,
+      endedAt: s.endedAt
+    }));
+    return { groupId, done: status.done, leads };
+  });
+
   // Warm transfer: DIANA saluda, valida identidad por fecha de nacimiento y
   // recien ahi transfiere al operador (a diferencia de test-bridge, que puentea
   // apenas contesta sin que DIANA hable).
