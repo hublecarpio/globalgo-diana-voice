@@ -27,6 +27,7 @@ import { GLOBAL_BLOCK_KEYS, STAGE_BLOCK_KEYS } from "./modules/scripts/script-ke
 import { getScriptBlock, listScriptBlocks, renderAllPendingBlocks, renderScriptBlock, upsertScriptBlock } from "./modules/scripts/script.service.js";
 import { can, type Permission, listRolePermissions } from "./modules/roles/role-policy.js";
 import { OperatorError, createOperator, getOwnPresence, listOperators, setPresence, updateOperator } from "./modules/operators/operators.service.js";
+import { listAudit, recordAudit } from "./modules/audit/audit.service.js";
 import { OPENAI_REALTIME_VOICES, getVoiceSettings, saveVoiceSettings } from "./modules/voice/voice-settings.service.js";
 import { isElevenLabsConfigured } from "./modules/voice/elevenlabs.service.js";
 import { smsAdapter } from "./modules/sms/sms.adapter.js";
@@ -149,13 +150,22 @@ export async function buildApp() {
 
   // Rate-limit dedicado anti fuerza-bruta (el global de 120/min es demasiado laxo
   // para el login).
-  app.post("/auth/login", { config: { rateLimit: { max: 5, timeWindow: "1 minute" } } }, async (request, reply) => {
+  app.post("/auth/login", { config: { rateLimit: { max: 5, timeWindow: "1 minute" } } }, async (request: any, reply) => {
     const body = z.object({ email: z.string().email(), password: z.string().min(1) }).parse(request.body);
     const user = await prisma.user.findUnique({ where: { email: body.email } });
-    if (!user || !user.active) throw new HttpError(401, "Invalid credentials");
-    const ok = await bcrypt.compare(body.password, user.passwordHash);
-    if (!ok) throw new HttpError(401, "Invalid credentials");
+    const ok = user?.active ? await bcrypt.compare(body.password, user.passwordHash) : false;
+    if (!user || !ok) {
+      // Fase 1 auditoria: intentos de acceso fallidos quedan registrados (con IP).
+      void recordAudit({ request, action: "auth.login_failed", entityType: "auth", entityId: body.email, metadata: { email: body.email } });
+      throw new HttpError(401, "Invalid credentials");
+    }
     const token = app.jwt.sign({ sub: user.id, role: user.role, email: user.email });
+    void recordAudit({
+      request: { user: { sub: user.id, email: user.email, role: user.role }, ip: request.ip, headers: request.headers },
+      action: "auth.login",
+      entityType: "auth",
+      entityId: user.id
+    });
     return reply.send({ token, user: { id: user.id, name: user.name, email: user.email, role: user.role } });
   });
 
@@ -183,7 +193,7 @@ export async function buildApp() {
     wrapOperator(() => listOperators())
   );
 
-  app.post("/operators", { preHandler: [(app as any).authorize("operators:manage")] }, async (request) => {
+  app.post("/operators", { preHandler: [(app as any).authorize("operators:manage")] }, async (request: any) => {
     const body = z
       .object({
         name: z.string().min(1),
@@ -192,10 +202,12 @@ export async function buildApp() {
         phoneNumber: z.string().min(6)
       })
       .parse(request.body);
-    return wrapOperator(() => createOperator(body));
+    const op = await wrapOperator(() => createOperator(body));
+    void recordAudit({ request, action: "operator.create", entityType: "user", entityId: op.id, after: { name: op.name, email: op.email, phoneNumber: op.phoneNumber } });
+    return op;
   });
 
-  app.patch("/operators/:id", { preHandler: [(app as any).authorize("operators:manage")] }, async (request) => {
+  app.patch("/operators/:id", { preHandler: [(app as any).authorize("operators:manage")] }, async (request: any) => {
     const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
     const body = z
       .object({
@@ -205,7 +217,89 @@ export async function buildApp() {
         active: z.boolean().optional()
       })
       .parse(request.body);
-    return wrapOperator(() => updateOperator(id, body));
+    const op = await wrapOperator(() => updateOperator(id, body));
+    void recordAudit({ request, action: "operator.update", entityType: "user", entityId: id, after: { ...body, password: body.password ? "[REDACTED]" : undefined } });
+    return op;
+  });
+
+  // --- Usuarios del sistema (register por admin; cualquier rol) -----------------
+  const sanitizeUser = (u: any) => ({ id: u.id, name: u.name, email: u.email, role: u.role, active: u.active, createdAt: u.createdAt });
+
+  app.get("/users", { preHandler: [(app as any).authorize("users:manage")] }, async () => {
+    const users = await prisma.user.findMany({ orderBy: { createdAt: "asc" } });
+    return users.map(sanitizeUser);
+  });
+
+  app.post("/users", { preHandler: [(app as any).authorize("users:manage")] }, async (request: any) => {
+    const body = z
+      .object({
+        name: z.string().min(1),
+        email: z.string().email(),
+        password: z.string().min(6),
+        role: z.nativeEnum(UserRole),
+        // Solo aplica si role=OPERADOR: telefono al que la cola marca.
+        phoneNumber: z.string().min(6).optional()
+      })
+      .parse(request.body);
+    if (body.role === UserRole.OPERADOR) {
+      if (!body.phoneNumber) throw new HttpError(400, "Un operador requiere phoneNumber");
+      const op = await wrapOperator(() => createOperator({ name: body.name, email: body.email, password: body.password, phoneNumber: body.phoneNumber! }));
+      void recordAudit({ request, action: "user.create", entityType: "user", entityId: op.id, after: { name: op.name, email: op.email, role: op.role } });
+      return op;
+    }
+    const email = body.email.trim().toLowerCase();
+    const existing = await prisma.user.findUnique({ where: { email } });
+    if (existing) throw new HttpError(409, "Ya existe un usuario con ese email");
+    const user = await prisma.user.create({
+      data: { name: body.name.trim(), email, passwordHash: await bcrypt.hash(body.password, 10), role: body.role, active: true }
+    });
+    void recordAudit({ request, action: "user.create", entityType: "user", entityId: user.id, after: sanitizeUser(user) });
+    return sanitizeUser(user);
+  });
+
+  app.patch("/users/:id", { preHandler: [(app as any).authorize("users:manage")] }, async (request: any) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const body = z
+      .object({
+        name: z.string().min(1).optional(),
+        password: z.string().min(6).optional(),
+        role: z.nativeEnum(UserRole).optional(),
+        active: z.boolean().optional()
+      })
+      .parse(request.body);
+    const before = await prisma.user.findUnique({ where: { id } });
+    if (!before) throw new HttpError(404, "Usuario no encontrado");
+    // Guardas anti-bloqueo: no puedes desactivarte ni degradarte a ti mismo, y
+    // el ultimo ADMIN activo no se puede desactivar ni degradar.
+    if (id === request.user.sub && (body.active === false || (body.role && body.role !== before.role))) {
+      throw new HttpError(400, "No puedes desactivar o cambiar el rol de tu propia cuenta");
+    }
+    if (before.role === UserRole.ADMIN && (body.active === false || (body.role && body.role !== UserRole.ADMIN))) {
+      const admins = await prisma.user.count({ where: { role: UserRole.ADMIN, active: true } });
+      if (admins <= 1) throw new HttpError(400, "No se puede desactivar o degradar al ultimo administrador activo");
+    }
+    const data: Record<string, unknown> = {};
+    if (body.name !== undefined) data.name = body.name.trim();
+    if (body.role !== undefined) data.role = body.role;
+    if (body.active !== undefined) data.active = body.active;
+    if (body.password) data.passwordHash = await bcrypt.hash(body.password, 10);
+    const user = await prisma.user.update({ where: { id }, data });
+    void recordAudit({ request, action: "user.update", entityType: "user", entityId: id, before: sanitizeUser(before), after: sanitizeUser(user) });
+    return sanitizeUser(user);
+  });
+
+  // --- Registro de auditoria: ¿quien hizo que? (ADMIN y SUPERVISOR) -------------
+  app.get("/audit", { preHandler: [(app as any).authorize("audit:read")] }, async (request) => {
+    const query = z
+      .object({
+        entityType: z.string().optional(),
+        entityId: z.string().optional(),
+        userId: z.string().uuid().optional(),
+        action: z.string().optional(),
+        limit: z.coerce.number().int().min(1).max(500).optional()
+      })
+      .parse(request.query);
+    return { entries: await listAudit(query) };
   });
 
   // Presencia del propio operador (login / pausa / logout de la cola).
@@ -217,7 +311,9 @@ export async function buildApp() {
     const body = z
       .object({ state: z.enum(["READY", "PAUSED", "LOGGED_OUT"]), reason: z.string().optional() })
       .parse(request.body);
-    return wrapOperator(() => setPresence(request.user.sub, body.state, body.reason));
+    const result = await wrapOperator(() => setPresence(request.user.sub, body.state, body.reason));
+    void recordAudit({ request, action: "agent.presence", entityType: "agent", entityId: request.user.sub, after: { state: body.state, reason: body.reason } });
+    return result;
   });
 
   app.get("/telephony/accounts", async () => prisma.telephonyAccount.findMany({ orderBy: { createdAt: "desc" } }));
@@ -327,6 +423,7 @@ export async function buildApp() {
       })
       .parse(request.body);
     const settings = await saveVoiceSettings(body);
+    void recordAudit({ request, action: "voice.settings", entityType: "voice_settings", entityId: "global", after: settings });
     return { settings };
   });
   app.get("/voice/sessions", async () =>
@@ -395,6 +492,7 @@ export async function buildApp() {
         speechMode: body.speechMode
       });
       session = result.session;
+      void recordAudit({ request: request as any, action: "voice.originate", entityType: "voice_session", entityId: result.session.id, metadata: { customerId: customer.id, dialNumber } });
       return { session: result.session, originate: { ...result.originate, originalPhoneNumber, dialNumber } };
     } catch (error: any) {
       session = error.session ?? session;
@@ -581,6 +679,7 @@ export async function buildApp() {
         })
       )
     );
+    void recordAudit({ request: request as any, action: "customer.import", entityType: "customer", entityId: "bulk", metadata: { imported: created.length } });
     return { imported: created.length };
   });
 
@@ -629,9 +728,11 @@ export async function buildApp() {
         askedIfRobot: body.askedIfRobot,
         contactStatus: body.contactStatus,
         collectionStatus: body.collectionStatus,
-        nextAction: body.nextAction || (body.doNotCall ? "NO_LLAMAR_BOT" : body.askedIfRobot ? "HUMANO_OBLIGATORIO" : "LLAMAR")
+        nextAction: body.nextAction || (body.doNotCall ? "NO_LLAMAR_BOT" : body.askedIfRobot ? "HUMANO_OBLIGATORIO" : "LLAMAR"),
+        createdBy: (request as any).user?.sub ?? null
       }
     });
+    void recordAudit({ request: request as any, action: "customer.create", entityType: "customer", entityId: customer.id, after: customer });
     await prisma.systemLog.create({
       data: {
         level: "info",
@@ -667,10 +768,16 @@ export async function buildApp() {
     return customer;
   });
 
-  app.patch("/customers/:id", async (request) => {
+  app.patch("/customers/:id", async (request: any) => {
     const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
     const body = z.record(z.any()).parse(request.body);
-    return prisma.customer.update({ where: { id }, data: body });
+    // Campos que el cliente HTTP no puede pisar (los maneja el sistema).
+    for (const k of ["id", "createdAt", "updatedAt", "createdBy", "updatedBy"]) delete body[k];
+    const before = await prisma.customer.findUnique({ where: { id } });
+    if (!before) throw new HttpError(404, "Customer not found");
+    const updated = await prisma.customer.update({ where: { id }, data: { ...body, updatedBy: request.user?.sub ?? null } });
+    void recordAudit({ request, action: "customer.update", entityType: "customer", entityId: id, before, after: updated });
+    return updated;
   });
 
   app.get("/customers/:id/timeline", async (request) => {
@@ -1448,16 +1555,29 @@ export async function buildApp() {
   });
 
   app.get("/promises", async () => prisma.paymentPromise.findMany({ orderBy: { createdAt: "desc" }, take: 100, include: { customer: true, call: true } }));
-  app.patch("/promises/:id/fulfilled", async (request) => prisma.paymentPromise.update({ where: z.object({ id: z.string().uuid() }).parse(request.params), data: { status: "CUMPLIDA", fulfilledAt: new Date() } }));
-  app.patch("/promises/:id/broken", async (request) => prisma.paymentPromise.update({ where: z.object({ id: z.string().uuid() }).parse(request.params), data: { status: "INCUMPLIDA", brokenAt: new Date() } }));
+  app.patch("/promises/:id/fulfilled", async (request: any) => {
+    const where = z.object({ id: z.string().uuid() }).parse(request.params);
+    const updated = await prisma.paymentPromise.update({ where, data: { status: "CUMPLIDA", fulfilledAt: new Date() } });
+    void recordAudit({ request, action: "promise.fulfilled", entityType: "promise", entityId: where.id, after: { status: "CUMPLIDA" } });
+    return updated;
+  });
+  app.patch("/promises/:id/broken", async (request: any) => {
+    const where = z.object({ id: z.string().uuid() }).parse(request.params);
+    const updated = await prisma.paymentPromise.update({ where, data: { status: "INCUMPLIDA", brokenAt: new Date() } });
+    void recordAudit({ request, action: "promise.broken", entityType: "promise", entityId: where.id, after: { status: "INCUMPLIDA" } });
+    return updated;
+  });
 
   app.get("/payment-claims", async () => prisma.paymentClaim.findMany({ orderBy: { createdAt: "desc" }, take: 100, include: { customer: true, call: true } }));
   app.get("/whatsapp-messages", async () => prisma.whatsappMessage.findMany({ orderBy: { createdAt: "desc" }, take: 100, include: { customer: true, call: true, promise: true } }));
   app.get("/escalations", async () => prisma.humanEscalation.findMany({ orderBy: { createdAt: "desc" }, take: 100, include: { customer: true, call: true } }));
-  app.patch("/escalations/:id/status", async (request) => {
+  app.patch("/escalations/:id/status", async (request: any) => {
     const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
     const body = z.object({ status: z.string(), assignedTo: z.string().uuid().optional(), notes: z.string().optional() }).parse(request.body);
-    return prisma.humanEscalation.update({ where: { id }, data: body });
+    const before = await prisma.humanEscalation.findUnique({ where: { id } });
+    const updated = await prisma.humanEscalation.update({ where: { id }, data: body });
+    void recordAudit({ request, action: "escalation.status", entityType: "escalation", entityId: id, before: { status: before?.status }, after: body });
+    return updated;
   });
   app.get("/quality/reviews", async () => prisma.qualityReview.findMany({ orderBy: { createdAt: "desc" }, take: 100, include: { call: { include: { customer: true } }, reviewer: true } }));
   app.post("/quality/reviews", async (request) => {
@@ -1689,6 +1809,13 @@ export async function buildApp() {
       ...result.failed.map((f) => ({ customerId: f.customerId, name: byId.get(f.customerId)?.fullName ?? "Cliente", phone: byId.get(f.customerId)?.phonePrimary ?? "", sessionId: null as string | null, error: f.error }))
     ];
 
+    void recordAudit({
+      request: request as any,
+      action: "callcenter.dispatch",
+      entityType: "campaign",
+      entityId: result.groupId,
+      metadata: { name: body.name ?? null, leads: body.customerIds.length, operators: operators.map((o) => ({ id: o.id, connected: o.connected })) }
+    });
     return { groupId: result.groupId, name: body.name ?? null, operators, leads };
   });
 

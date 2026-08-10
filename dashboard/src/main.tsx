@@ -41,7 +41,7 @@ import AnalyticsView from "./AnalyticsView";
 const apiBase = import.meta.env.VITE_API_URL ?? "http://localhost:3000";
 const useStaticDemo = staticDemoEnabled();
 
-type View = "dashboard" | "analytics" | "demo" | "voice" | "voicecfg" | "customers" | "campaigns" | "dialer" | "callcenter" | "calls" | "promises" | "escalations" | "scripts" | "quality" | "debug" | "settings" | "operators" | "agentme";
+type View = "dashboard" | "analytics" | "demo" | "voice" | "voicecfg" | "customers" | "campaigns" | "dialer" | "callcenter" | "calls" | "promises" | "escalations" | "scripts" | "quality" | "debug" | "settings" | "operators" | "agentme" | "users";
 type Row = Record<string, any>;
 type GroupCount<T extends string> = { _count: number } & Record<T, string | number | null>;
 type Summary = {
@@ -158,6 +158,7 @@ const navItems: Array<{ view: View; label: string; icon: typeof Home; roles?: st
   { view: "escalations", label: "Derivaciones", icon: Headphones, hideFor: ["OPERADOR"] },
   { view: "scripts", label: "Guiones", icon: FileText, hideFor: ["OPERADOR"] },
   { view: "operators", label: "Operadores", icon: UserCheck, roles: ["ADMIN"] },
+  { view: "users", label: "Usuarios", icon: ShieldCheck, roles: ["ADMIN"] },
   { view: "voicecfg", label: "Voz", icon: Mic, roles: ["ADMIN", "SUPERVISOR"] },
   { view: "settings", label: "Configuración", icon: Settings, hideFor: ["OPERADOR"] }
 ];
@@ -190,7 +191,8 @@ const viewPaths: Record<View, string> = {
   debug: "/debug",
   settings: "/configuracion",
   operators: "/operadores",
-  agentme: "/mi-central"
+  agentme: "/mi-central",
+  users: "/usuarios"
 };
 const pathToView = (path: string): View | null => {
   const entry = (Object.entries(viewPaths) as Array<[View, string]>).find(([, p]) => p === path);
@@ -1662,6 +1664,135 @@ function AgentMeView() {
   );
 }
 
+// --- Usuarios del sistema (register por admin, cualquier rol) + auditoría ----
+type SysUser = { id: string; name: string; email: string; role: string; active: boolean; createdAt?: string };
+type AuditEntry = { id: string; action: string; entityType: string; entityId: string; createdAt: string; ipAddress?: string | null; user?: { name: string; email: string } | null };
+
+const ROLE_OPTIONS = ["ADMIN", "SUPERVISOR", "COBRANZA", "QA", "SOLO_LECTURA", "OPERADOR"];
+const AUDIT_ACTION_LABELS: Record<string, string> = {
+  "auth.login": "Inició sesión",
+  "auth.login_failed": "Intento de acceso fallido",
+  "user.create": "Creó usuario",
+  "user.update": "Modificó usuario",
+  "operator.create": "Creó operador",
+  "operator.update": "Modificó operador",
+  "customer.create": "Creó cliente",
+  "customer.update": "Modificó cliente",
+  "customer.import": "Importó clientes",
+  "promise.fulfilled": "Marcó promesa cumplida",
+  "promise.broken": "Marcó promesa incumplida",
+  "escalation.status": "Cambió estado de derivación",
+  "voice.settings": "Cambió la voz del agente",
+  "voice.originate": "Originó llamada",
+  "callcenter.dispatch": "Lanzó campaña de call center",
+  "agent.presence": "Cambió su presencia"
+};
+
+function UsersView() {
+  const [users, setUsers] = React.useState<SysUser[]>([]);
+  const [audit, setAudit] = React.useState<AuditEntry[]>([]);
+  const [form, setForm] = React.useState({ name: "", email: "", password: "", role: "COBRANZA", phoneNumber: "" });
+  const [busy, setBusy] = React.useState(false);
+  const [message, setMessage] = React.useState<{ ok: boolean; text: string } | null>(null);
+
+  async function load() {
+    const [u, a] = await Promise.all([
+      getJson<SysUser[]>("/users", []),
+      getJson<{ entries: AuditEntry[] }>("/audit?limit=30", { entries: [] })
+    ]);
+    setUsers(Array.isArray(u) ? u : []);
+    setAudit(a?.entries ?? []);
+  }
+  React.useEffect(() => { load(); }, []);
+
+  async function create() {
+    if (!form.name || !form.email || !form.password) { setMessage({ ok: false, text: "Completa nombre, email y contraseña." }); return; }
+    if (form.role === "OPERADOR" && !form.phoneNumber) { setMessage({ ok: false, text: "Un operador necesita teléfono." }); return; }
+    setBusy(true);
+    setMessage(null);
+    const payload: Record<string, unknown> = { name: form.name, email: form.email, password: form.password, role: form.role };
+    if (form.role === "OPERADOR") payload.phoneNumber = form.phoneNumber;
+    const result = await postJson<any>("/users", payload, null);
+    setBusy(false);
+    if (result?.error || !result?.id) { setMessage({ ok: false, text: result?.message ?? "No se pudo crear." }); return; }
+    setForm({ name: "", email: "", password: "", role: "COBRANZA", phoneNumber: "" });
+    setMessage({ ok: true, text: "Usuario creado." });
+    load();
+  }
+
+  async function toggleActive(u: SysUser) {
+    const result = await patchJson<any>(`/users/${u.id}`, { active: !u.active }, null);
+    if (result && !result.error) load();
+    else setMessage({ ok: false, text: result?.message ?? "No se pudo actualizar." });
+  }
+
+  return (
+    <main className="content">
+      <section className="panel fullPanel">
+        <div className="panelHeader"><div><h2>Usuarios del sistema</h2><p className="muted">Crea cuentas con su rol. Los operadores del call center también pueden crearse aquí (con teléfono).</p></div><ShieldCheck size={18} /></div>
+        <div className="formGrid">
+          <label>Nombre<input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="Nombre completo" /></label>
+          <label>Email<input value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} placeholder="usuario@globalgo.local" /></label>
+          <label>Contraseña<input type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} placeholder="mínimo 6 caracteres" /></label>
+          <label>Rol
+            <select value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })}>
+              {ROLE_OPTIONS.map((r) => <option key={r} value={r}>{r}</option>)}
+            </select>
+          </label>
+          {form.role === "OPERADOR" && (
+            <label>Teléfono del operador<input value={form.phoneNumber} onChange={(e) => setForm({ ...form, phoneNumber: e.target.value })} placeholder="51999888777" /></label>
+          )}
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 12 }}>
+          <button className="primaryButton" type="button" onClick={create} disabled={busy}><Plus size={16} /> {busy ? "Creando..." : "Crear usuario"}</button>
+          {message && <span className={message.ok ? "pill stage1" : "pill stage4"}>{message.text}</span>}
+        </div>
+      </section>
+
+      <section className="panel fullPanel tablePanel">
+        <div className="panelHeader"><h2>Cuentas</h2><button className="ghostButton" type="button" onClick={load}><RefreshCw size={15} /> Refrescar</button></div>
+        <div className="tableScroll">
+          <table>
+            <thead><tr><th>Nombre</th><th>Email</th><th>Rol</th><th>Estado</th><th></th></tr></thead>
+            <tbody>
+              {users.map((u) => (
+                <tr key={u.id}>
+                  <td><strong>{u.name}</strong></td>
+                  <td>{u.email}</td>
+                  <td><span className="pill stage2">{u.role}</span></td>
+                  <td>{u.active ? <span className="pill stage1">Activa</span> : <span className="pill stage4">Inactiva</span>}</td>
+                  <td><button className="ghostButton" type="button" onClick={() => toggleActive(u)}>{u.active ? "Desactivar" : "Activar"}</button></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section className="panel fullPanel tablePanel">
+        <div className="panelHeader"><div><h2>Actividad reciente</h2><p className="muted">Quién hizo qué (registro de auditoría)</p></div></div>
+        <div className="tableScroll">
+          <table>
+            <thead><tr><th>Cuándo</th><th>Quién</th><th>Acción</th><th>Sobre</th><th>IP</th></tr></thead>
+            <tbody>
+              {audit.length === 0 && <tr><td colSpan={5} className="muted">Sin actividad registrada aún.</td></tr>}
+              {audit.map((e) => (
+                <tr key={e.id}>
+                  <td>{dateTimeLabel(e.createdAt)}</td>
+                  <td>{e.user ? e.user.name : <span className="muted">sistema</span>}</td>
+                  <td>{AUDIT_ACTION_LABELS[e.action] ?? e.action}</td>
+                  <td><span className="muted">{e.entityType}</span></td>
+                  <td className="muted">{e.ipAddress ?? "—"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  );
+}
+
 function App() {
   const [session, setSession] = React.useState<Session | null>(() => {
     const raw = localStorage.getItem("diana-session");
@@ -1853,6 +1984,7 @@ function App() {
         {view === "dialer" && <DialerView campaigns={campaigns} dialerQueue={dialerQueue} actionResult={dialerActionResult} running={runningCampaignId} runNext={runCampaignNext} runBatch={runCampaignBatch} select={setSelected} />}
         {view === "voicecfg" && <VoiceSettingsView session={session} />}
         {view === "operators" && <OperatorsView />}
+        {view === "users" && <UsersView />}
         {view === "agentme" && <AgentMeView />}
         {view === "callcenter" && <CallCenterView />}
         {view === "calls" && <CallsView calls={calls} select={setSelected} />}

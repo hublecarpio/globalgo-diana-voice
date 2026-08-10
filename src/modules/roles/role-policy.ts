@@ -15,7 +15,9 @@ export const permissions = {
   voiceOperate: "voice:operate",
   voiceConfigure: "voice:configure",
   rolesRead: "roles:read",
-  operatorsManage: "operators:manage"
+  operatorsManage: "operators:manage",
+  usersManage: "users:manage",
+  auditRead: "audit:read"
 } as const;
 
 export type Permission = (typeof permissions)[keyof typeof permissions];
@@ -35,7 +37,9 @@ const descriptions: Record<Permission, string> = {
   [permissions.voiceOperate]: "Operar sesiones de voz, AudioSocket y simulador DIANA.",
   [permissions.voiceConfigure]: "Configurar Asterisk, proveedores STT/LLM/TTS y secretos.",
   [permissions.rolesRead]: "Consultar matriz de roles y permisos.",
-  [permissions.operatorsManage]: "Crear, activar y administrar operadores del call center."
+  [permissions.operatorsManage]: "Crear, activar y administrar operadores del call center.",
+  [permissions.usersManage]: "Crear y administrar usuarios del sistema (cualquier rol).",
+  [permissions.auditRead]: "Consultar el registro de auditoria (quien hizo que)."
 };
 
 export const rolePermissionMatrix: Record<UserRole, Permission[]> = {
@@ -51,7 +55,8 @@ export const rolePermissionMatrix: Record<UserRole, Permission[]> = {
     permissions.qaReview,
     permissions.debugRead,
     permissions.voiceOperate,
-    permissions.rolesRead
+    permissions.rolesRead,
+    permissions.auditRead
   ],
   [UserRole.COBRANZA]: [
     permissions.dashboardRead,

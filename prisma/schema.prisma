@@ -84,6 +84,10 @@ model Customer {
   collectionStatus           String             @default("EN_MORA") @map("collection_status")
   lastCallAt                 DateTime?          @map("last_call_at")
   nextAction                 String?            @map("next_action")
+  // Fase 1 auditoria: "ultima edicion por". IDs de User sin FK dura (el detalle
+  // completo de cada cambio vive en AuditLog).
+  createdBy                  String?            @map("created_by") @db.Uuid
+  updatedBy                  String?            @map("updated_by") @db.Uuid
   createdAt                  DateTime           @default(now()) @map("created_at")
   updatedAt                  DateTime           @updatedAt @map("updated_at")
   calls                      Call[]
@@ -404,6 +408,12 @@ model AuditLog {
   id         String   @id @default(uuid()) @db.Uuid
   actorType  String   @map("actor_type")
   actorId    String?  @map("actor_id")
+  // Fase 1 auditoria: quien (usuario autenticado), desde donde (IP) y con que
+  // cliente (user-agent). userId es el sub del JWT; sin FK dura para no acoplar
+  // el log a borrados de usuarios.
+  userId     String?  @map("user_id") @db.Uuid
+  ipAddress  String?  @map("ip_address")
+  userAgent  String?  @map("user_agent")
   action     String
   entityType String   @map("entity_type")
   entityId   String   @map("entity_id")
@@ -412,6 +422,9 @@ model AuditLog {
   metadata   Json?
   createdAt  DateTime @default(now()) @map("created_at")
 
+  @@index([entityType, entityId])
+  @@index([userId, createdAt])
+  @@index([createdAt])
   @@map("audit_logs")
 }
 
