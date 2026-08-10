@@ -84,7 +84,9 @@ function liveStatusMeta(status?: string): { label: string; className: string } {
 function listenWsUrl(sessionId: string): string {
   const base = new URL(apiBase, window.location.href);
   const protocol = base.protocol === "https:" ? "wss:" : "ws:";
-  return `${protocol}//${base.host}/voice/listen/${encodeURIComponent(sessionId)}`;
+  // JWT por query: los WebSocket del navegador no pueden mandar Authorization.
+  const token = authHeaders().authorization?.replace(/^Bearer /, "") ?? "";
+  return `${protocol}//${base.host}/voice/listen/${encodeURIComponent(sessionId)}?token=${encodeURIComponent(token)}`;
 }
 
 /**

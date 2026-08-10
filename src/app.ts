@@ -40,13 +40,24 @@ import { HttpError } from "./shared/errors/http-error.js";
 import { registerTraceMiddleware } from "./shared/middleware/trace.js";
 import { maskDni, maskPhone } from "./shared/utils/masking.js";
 
+// Fase 0 seguridad: rutas publicas del gate default-deny. Todo lo demas exige JWT.
+const PUBLIC_ROUTES = new Set(["/health", "/ready", "/auth/login"]);
+const PUBLIC_PREFIXES = ["/docs"];
+// Webhooks: no llevan JWT; se validan por secreto compartido (x-webhook-secret).
+const WEBHOOK_PREFIXES = ["/webhooks/", "/retell/functions/"];
+
 export async function buildApp() {
   const app = Fastify({ logger });
+
+  // Produccion jamas debe arrancar con el secreto de desarrollo.
+  if (env.NODE_ENV === "production" && env.JWT_SECRET === "dev-secret") {
+    throw new Error("JWT_SECRET no configurado: no se puede arrancar en produccion con el default de desarrollo");
+  }
 
   await app.register(helmet);
   await app.register(cors, { origin: env.CORS_ORIGIN === "*" ? true : env.CORS_ORIGIN });
   await app.register(rateLimit, { max: 120, timeWindow: "1 minute" });
-  await app.register(jwt, { secret: env.JWT_SECRET });
+  await app.register(jwt, { secret: env.JWT_SECRET, sign: { expiresIn: env.JWT_TTL } });
   await app.register(swagger, {
     openapi: {
       info: { title: "DIANA API", version: "0.1.0" },
@@ -88,6 +99,42 @@ export async function buildApp() {
     });
   });
 
+  // ---- Gate global default-deny (Fase 0 seguridad) --------------------------
+  // Toda ruta no publica exige JWT valido. El token puede venir por header
+  // Authorization o por query ?token= (EventSource/WebSocket/links de descarga
+  // no pueden mandar headers). Los webhooks se validan aparte por secreto
+  // compartido. API_AUTH_ENFORCED=false lo apaga (emergencia / tests legacy).
+  app.addHook("onRequest", async (request: any, reply) => {
+    if (!env.API_AUTH_ENFORCED) return;
+    if (request.method === "OPTIONS") return; // preflight CORS
+    const path = String(request.raw.url ?? "").split("?")[0];
+    if (PUBLIC_ROUTES.has(path) || PUBLIC_PREFIXES.some((p) => path.startsWith(p))) return;
+
+    if (WEBHOOK_PREFIXES.some((p) => path.startsWith(p))) {
+      // Webhooks: secreto compartido. Sin secreto configurado: fail-closed en
+      // produccion, permitido en dev/test (flujos locales y suite legacy).
+      const secret = env.RETELL_WEBHOOK_SECRET?.trim();
+      if (!secret) {
+        if (env.NODE_ENV === "production") {
+          return reply.status(503).send({ message: "Webhook no habilitado (secreto no configurado)" });
+        }
+        return;
+      }
+      if (request.headers["x-webhook-secret"] !== secret) {
+        return reply.status(401).send({ message: "Webhook no autorizado" });
+      }
+      return;
+    }
+
+    // Token por query para SSE/WS/descargas (EventSource y <a download> no
+    // pueden adjuntar el header Authorization).
+    const queryToken = (request.query as Record<string, unknown> | undefined)?.token;
+    if (!request.headers.authorization && typeof queryToken === "string" && queryToken) {
+      request.headers.authorization = `Bearer ${queryToken}`;
+    }
+    await request.jwtVerify();
+  });
+
   app.decorate("authenticate", async (request: any) => request.jwtVerify());
 
   // Autorizacion por rol: verifica el JWT y exige el permiso `permission` segun la
@@ -100,7 +147,9 @@ export async function buildApp() {
     }
   });
 
-  app.post("/auth/login", async (request, reply) => {
+  // Rate-limit dedicado anti fuerza-bruta (el global de 120/min es demasiado laxo
+  // para el login).
+  app.post("/auth/login", { config: { rateLimit: { max: 5, timeWindow: "1 minute" } } }, async (request, reply) => {
     const body = z.object({ email: z.string().email(), password: z.string().min(1) }).parse(request.body);
     const user = await prisma.user.findUnique({ where: { email: body.email } });
     if (!user || !user.active) throw new HttpError(401, "Invalid credentials");
@@ -1690,11 +1739,23 @@ export async function buildApp() {
   const listenPathRegex = /^\/voice\/listen\/([^/]+)$/;
 
   app.server.on("upgrade", (req, socket, head) => {
-    const path = (req.url ?? "").split("?")[0];
+    const [path, queryString] = (req.url ?? "").split("?");
     const match = listenPathRegex.exec(path);
     if (!match) {
       socket.destroy();
       return;
+    }
+    // Fase 0 seguridad: la escucha en vivo transmite audio de llamadas -> exige
+    // JWT valido via ?token= (los WebSocket del navegador no mandan headers).
+    if (env.API_AUTH_ENFORCED) {
+      const token = new URLSearchParams(queryString ?? "").get("token");
+      try {
+        if (!token) throw new Error("missing token");
+        app.jwt.verify(token);
+      } catch {
+        socket.destroy();
+        return;
+      }
     }
     const sessionId = decodeURIComponent(match[1]);
     listenWss.handleUpgrade(req, socket, head, (ws) => {

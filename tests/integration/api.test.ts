@@ -102,6 +102,10 @@ function resetPrismaMock() {
   });
 }
 
+// Suite legada: prueba la logica de negocio de las rutas SIN pasar por el gate
+// global de auth (Fase 0). El gate en si se cubre en tests/integration/auth-gate.test.ts.
+process.env.API_AUTH_ENFORCED = "false";
+
 async function makeApp() {
   const { buildApp } = await import("../../src/app.js");
   const app = await buildApp();

@@ -1311,7 +1311,9 @@ function RecordingActions({ sessionId }: { sessionId: string }) {
   }, [sessionId]);
 
   const sorted = [...recordings].sort((a, b) => RECORDING_ORDER.indexOf(a.kind) - RECORDING_ORDER.indexOf(b.kind));
-  const audioUrl = (kind: string, format: "wav" | "mp3") => `${apiBase}/voice/sessions/${sessionId}/recording?kind=${kind}&format=${format}`;
+  // JWT por query: los <a download> no pueden mandar el header Authorization.
+  const linkToken = encodeURIComponent(authHeaders().authorization?.replace(/^Bearer /, "") ?? "");
+  const audioUrl = (kind: string, format: "wav" | "mp3") => `${apiBase}/voice/sessions/${sessionId}/recording?kind=${kind}&format=${format}&token=${linkToken}`;
 
   return (
     <section className="detailBlock">
@@ -1332,7 +1334,7 @@ function RecordingActions({ sessionId }: { sessionId: string }) {
               ))}
             </div>}
       <div className="recordingActions transcriptActions">
-        <a className="ghostButton" href={`${apiBase}/voice/sessions/${sessionId}/transcript?format=txt`} download><FileText size={14} /> Descargar transcripcion</a>
+        <a className="ghostButton" href={`${apiBase}/voice/sessions/${sessionId}/transcript?format=txt&token=${linkToken}`} download><FileText size={14} /> Descargar transcripcion</a>
       </div>
     </section>
   );

@@ -34,7 +34,15 @@ const envSchema = z.object({
   DATABASE_URL: z.string().default("postgresql://diana:diana@localhost:5432/diana"),
   REDIS_URL: z.string().default("redis://localhost:6379"),
   JWT_SECRET: z.string().default("dev-secret"),
+  // Fase 0 seguridad: TTL del JWT (antes: sin expiracion). Formato @fastify/jwt ("12h", "7d").
+  JWT_TTL: z.string().default("12h"),
+  // Gate global default-deny de la API. true = toda ruta no publica exige JWT.
+  // Solo apagar en emergencias o tests legacy (los tests nuevos lo cubren activado).
+  API_AUTH_ENFORCED: envBoolean.default(true),
   RETELL_API_KEY: z.string().optional(),
+  // Secreto compartido para webhooks /webhooks/retell y /retell/functions/*
+  // (header x-webhook-secret). Sin configurar: en produccion se RECHAZAN (fail-closed);
+  // en dev/test se permiten para no romper flujos locales.
   RETELL_WEBHOOK_SECRET: z.string().optional(),
   OPENAI_API_KEY: z.string().optional(),
   OPENAI_LLM_MODEL: z.string().default("gpt-4.1-mini"),

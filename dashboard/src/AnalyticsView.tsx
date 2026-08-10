@@ -85,9 +85,21 @@ function hourLabel(iso: string): string {
   return `${String(date.getHours()).padStart(2, "0")}h`;
 }
 
+// JWT de la sesion (localStorage "diana-session"): Bearer en fetch y ?token= en
+// EventSource (SSE no soporta headers).
+function sessionToken(): string {
+  try {
+    const raw = localStorage.getItem("diana-session");
+    return raw ? (JSON.parse(raw)?.token ?? "") : "";
+  } catch {
+    return "";
+  }
+}
+
 async function fetchJson<T>(path: string, fallback: T): Promise<T> {
   try {
-    const response = await fetch(`${apiBase}${path}`);
+    const token = sessionToken();
+    const response = await fetch(`${apiBase}${path}`, token ? { headers: { authorization: `Bearer ${token}` } } : undefined);
     if (!response.ok) return fallback;
     return await response.json();
   } catch {
@@ -266,7 +278,7 @@ export default function AnalyticsView() {
   // Conexion en vivo por EventSource (SSE) al snapshot de KPIs.
   React.useEffect(() => {
     setLive("conectando");
-    const source = new EventSource(`${apiBase}/analytics/stream?${query}`);
+    const source = new EventSource(`${apiBase}/analytics/stream?${query}&token=${encodeURIComponent(sessionToken())}`);
     source.addEventListener("kpis", (event) => {
       try {
         const snapshot = JSON.parse((event as MessageEvent).data) as { generatedAt: string; kpis: Kpis };
