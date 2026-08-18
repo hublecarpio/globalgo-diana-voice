@@ -28,6 +28,7 @@ import { getScriptBlock, listScriptBlocks, renderAllPendingBlocks, renderScriptB
 import { can, type Permission, listRolePermissions } from "./modules/roles/role-policy.js";
 import { OperatorError, createOperator, getOwnPresence, listOperators, setPresence, updateOperator } from "./modules/operators/operators.service.js";
 import { listAudit, recordAudit } from "./modules/audit/audit.service.js";
+import { recordStatusChanges, syncCustomerPromiseDates } from "./modules/customers/customer-history.service.js";
 import { OPENAI_REALTIME_VOICES, getVoiceSettings, saveVoiceSettings } from "./modules/voice/voice-settings.service.js";
 import { isElevenLabsConfigured } from "./modules/voice/elevenlabs.service.js";
 import { smsAdapter } from "./modules/sms/sms.adapter.js";
@@ -704,7 +705,13 @@ export async function buildApp() {
       askedIfRobot: z.boolean().default(false),
       contactStatus: z.string().trim().default("NUEVO"),
       collectionStatus: z.string().trim().default("EN_MORA"),
-      nextAction: z.string().trim().optional()
+      nextAction: z.string().trim().optional(),
+      // Fase 2: financiamiento (opcional).
+      financingId: z.string().trim().optional(),
+      disbursementDate: z.string().optional(),
+      totalFinancedAmount: z.coerce.number().positive().optional(),
+      installmentsTotal: z.coerce.number().int().positive().optional(),
+      installmentsPaid: z.coerce.number().int().min(0).optional()
     }).parse(request.body);
     const totalOverdueAmount = body.totalOverdueAmount ?? body.weeklyInstallmentAmount * body.currentOverdueInstallments;
     const customer = await prisma.customer.create({
@@ -729,6 +736,11 @@ export async function buildApp() {
         contactStatus: body.contactStatus,
         collectionStatus: body.collectionStatus,
         nextAction: body.nextAction || (body.doNotCall ? "NO_LLAMAR_BOT" : body.askedIfRobot ? "HUMANO_OBLIGATORIO" : "LLAMAR"),
+        financingId: body.financingId || undefined,
+        disbursementDate: body.disbursementDate ? new Date(body.disbursementDate) : undefined,
+        totalFinancedAmount: body.totalFinancedAmount !== undefined ? String(body.totalFinancedAmount) : undefined,
+        installmentsTotal: body.installmentsTotal,
+        installmentsPaid: body.installmentsPaid,
         createdBy: (request as any).user?.sub ?? null
       }
     });
@@ -749,11 +761,21 @@ export async function buildApp() {
 
   app.get("/customers", async (request) => {
     const query = z.object({ q: z.string().optional(), stage: z.coerce.number().optional() }).parse(request.query);
+    // Fase 2: la busqueda backend ahora cubre nombre, DNI, telefonos, id de
+    // financiamiento e id externo (antes solo nombre+DNI; el resto se filtraba
+    // en el frontend sobre 100 filas).
     return prisma.customer.findMany({
       where: {
         delinquencyStage: query.stage,
         OR: query.q
-          ? [{ fullName: { contains: query.q, mode: "insensitive" } }, { dni: { contains: query.q } }]
+          ? [
+              { fullName: { contains: query.q, mode: "insensitive" } },
+              { dni: { contains: query.q } },
+              { phonePrimary: { contains: query.q } },
+              { phoneWhatsapp: { contains: query.q } },
+              { financingId: { contains: query.q, mode: "insensitive" } },
+              { externalId: { contains: query.q, mode: "insensitive" } }
+            ]
           : undefined
       },
       orderBy: { createdAt: "desc" },
@@ -777,18 +799,45 @@ export async function buildApp() {
     if (!before) throw new HttpError(404, "Customer not found");
     const updated = await prisma.customer.update({ where: { id }, data: { ...body, updatedBy: request.user?.sub ?? null } });
     void recordAudit({ request, action: "customer.update", entityType: "customer", entityId: id, before, after: updated });
+    // Fase 2: transiciones de estado (collectionStatus/contactStatus/tramo/doNotCall)
+    // quedan en el historial propio del cliente (alimenta el timeline).
+    void recordStatusChanges(id, before as any, body, request.user?.sub ?? null);
     return updated;
+  });
+
+  // --- Fase 2: notas/comentarios de gestion por cliente -------------------------
+  app.get("/customers/:id/notes", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const notes = await prisma.customerNote.findMany({ where: { customerId: id }, orderBy: { createdAt: "desc" }, take: 100 });
+    const authorIds = [...new Set(notes.map((n) => n.authorId).filter(Boolean))] as string[];
+    const authors = authorIds.length ? await prisma.user.findMany({ where: { id: { in: authorIds } }, select: { id: true, name: true } }) : [];
+    const byId = new Map(authors.map((a) => [a.id, a.name]));
+    return notes.map((n) => ({ ...n, authorName: n.authorId ? byId.get(n.authorId) ?? null : null }));
+  });
+
+  app.post("/customers/:id/notes", async (request: any) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const body = z.object({ body: z.string().trim().min(1).max(2000) }).parse(request.body);
+    const customer = await prisma.customer.findUnique({ where: { id }, select: { id: true } });
+    if (!customer) throw new HttpError(404, "Customer not found");
+    const note = await prisma.customerNote.create({
+      data: { customerId: id, authorId: request.user?.sub ?? null, body: body.body }
+    });
+    void recordAudit({ request, action: "customer.note", entityType: "customer", entityId: id, after: { note: body.body } });
+    return note;
   });
 
   app.get("/customers/:id/timeline", async (request) => {
     const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
-    const [calls, promises, whatsapp, escalations] = await Promise.all([
+    const [calls, promises, whatsapp, escalations, notes, statusHistory] = await Promise.all([
       prisma.call.findMany({ where: { customerId: id }, orderBy: { createdAt: "desc" } }),
       prisma.paymentPromise.findMany({ where: { customerId: id }, orderBy: { createdAt: "desc" } }),
       prisma.whatsappMessage.findMany({ where: { customerId: id }, orderBy: { createdAt: "desc" } }),
-      prisma.humanEscalation.findMany({ where: { customerId: id }, orderBy: { createdAt: "desc" } })
+      prisma.humanEscalation.findMany({ where: { customerId: id }, orderBy: { createdAt: "desc" } }),
+      prisma.customerNote.findMany({ where: { customerId: id }, orderBy: { createdAt: "desc" }, take: 100 }),
+      prisma.customerStatusHistory.findMany({ where: { customerId: id }, orderBy: { createdAt: "desc" }, take: 100 })
     ]);
-    return { calls, promises, whatsapp, escalations };
+    return { calls, promises, whatsapp, escalations, notes, statusHistory };
   });
 
   app.post("/campaigns", async (request) => {
@@ -1559,12 +1608,14 @@ export async function buildApp() {
     const where = z.object({ id: z.string().uuid() }).parse(request.params);
     const updated = await prisma.paymentPromise.update({ where, data: { status: "CUMPLIDA", fulfilledAt: new Date() } });
     void recordAudit({ request, action: "promise.fulfilled", entityType: "promise", entityId: where.id, after: { status: "CUMPLIDA" } });
+    await syncCustomerPromiseDates(updated.customerId);
     return updated;
   });
   app.patch("/promises/:id/broken", async (request: any) => {
     const where = z.object({ id: z.string().uuid() }).parse(request.params);
     const updated = await prisma.paymentPromise.update({ where, data: { status: "INCUMPLIDA", brokenAt: new Date() } });
     void recordAudit({ request, action: "promise.broken", entityType: "promise", entityId: where.id, after: { status: "INCUMPLIDA" } });
+    await syncCustomerPromiseDates(updated.customerId);
     return updated;
   });
 

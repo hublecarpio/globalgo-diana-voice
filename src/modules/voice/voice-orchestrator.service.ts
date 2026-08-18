@@ -340,6 +340,13 @@ export async function executeToolAction(
         notes: action.payload.reason
       }
     });
+    // Fase 2 integridad: back-reference Call.promiseId (antes quedaba NULL) y
+    // compromisos desnormalizados en el cliente. Best-effort: no rompe la llamada.
+    if (call?.id) {
+      await prisma.call.update({ where: { id: call.id }, data: { promiseId: promise.id } }).catch(() => undefined);
+    }
+    const { syncCustomerPromiseDates } = await import("../customers/customer-history.service.js");
+    await syncCustomerPromiseDates(customer.id);
     const whatsapp = await dispatchWhatsapp({
       customerId: customer.id,
       callId: call?.id,

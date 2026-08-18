@@ -180,9 +180,18 @@ async function updateBySession(sessionId: string, data: Prisma.CallAttemptUpdate
 
 /** AudioSocket adjunto: el cliente contesto. answered=true + answeredAt. */
 export async function markAnsweredBySession(sessionId: string): Promise<void> {
+  // Fase 2 integridad: resolver el Call de negocio de la sesion y enlazarlo al
+  // intento (antes CallAttempt.callId quedaba siempre NULL y el join era inutil).
+  let callId: string | null = null;
+  try {
+    const session = await prisma.voiceSession.findUnique({ where: { id: sessionId }, select: { callId: true } });
+    callId = session?.callId ?? null;
+  } catch {
+    /* best-effort */
+  }
   await updateBySession(
     sessionId,
-    { answered: true, answeredAt: new Date(), dialResult: "ANSWERED" },
+    { answered: true, answeredAt: new Date(), dialResult: "ANSWERED", ...(callId ? { callId } : {}) },
     "markAnsweredBySession"
   );
 }

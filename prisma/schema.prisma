@@ -84,6 +84,17 @@ model Customer {
   collectionStatus           String             @default("EN_MORA") @map("collection_status")
   lastCallAt                 DateTime?          @map("last_call_at")
   nextAction                 String?            @map("next_action")
+  // Fase 2 (modelo de datos): financiamiento del credito vehicular. El modelo
+  // previo solo veia la MORA; esto agrega el cronograma del credito.
+  financingId                String?            @unique @map("financing_id")
+  disbursementDate           DateTime?          @map("disbursement_date") @db.Date
+  totalFinancedAmount        Decimal?           @map("total_financed_amount") @db.Decimal(12, 2)
+  installmentsTotal          Int?               @map("installments_total")
+  installmentsPaid           Int?               @map("installments_paid")
+  // Fase 2: ultimo/proximo compromiso desnormalizados (fuente: PaymentPromise;
+  // se sincronizan al crear/cumplir/romper promesas).
+  lastPromiseDate            DateTime?          @map("last_promise_date") @db.Date
+  nextPromiseDate            DateTime?          @map("next_promise_date") @db.Date
   // Fase 1 auditoria: "ultima edicion por". IDs de User sin FK dura (el detalle
   // completo de cada cambio vive en AuditLog).
   createdBy                  String?            @map("created_by") @db.Uuid
@@ -97,6 +108,8 @@ model Customer {
   humanEscalations           HumanEscalation[]
   campaignCustomers          CampaignCustomer[]
   voiceSessions              VoiceSession[]
+  notes                      CustomerNote[]
+  statusHistory              CustomerStatusHistory[]
 
   @@index([dni])
   @@index([phonePrimary])
@@ -402,6 +415,37 @@ model HumanEscalation {
 
   @@index([status])
   @@map("human_escalations")
+}
+
+/// Fase 2: comentarios/notas de gestion sobre un cliente (quien y cuando).
+/// authorId = User.id sin FK dura (mismo criterio que AuditLog).
+model CustomerNote {
+  id         String   @id @default(uuid()) @db.Uuid
+  customerId String   @map("customer_id") @db.Uuid
+  authorId   String?  @map("author_id") @db.Uuid
+  body       String
+  createdAt  DateTime @default(now()) @map("created_at")
+  customer   Customer @relation(fields: [customerId], references: [id])
+
+  @@index([customerId, createdAt])
+  @@map("customer_notes")
+}
+
+/// Fase 2: historial de transiciones de estado del cliente (collectionStatus,
+/// contactStatus, delinquencyStage). Alimenta el timeline; el detalle crudo del
+/// cambio completo vive en AuditLog.
+model CustomerStatusHistory {
+  id         String   @id @default(uuid()) @db.Uuid
+  customerId String   @map("customer_id") @db.Uuid
+  field      String
+  oldValue   String?  @map("old_value")
+  newValue   String   @map("new_value")
+  changedBy  String?  @map("changed_by") @db.Uuid
+  createdAt  DateTime @default(now()) @map("created_at")
+  customer   Customer @relation(fields: [customerId], references: [id])
+
+  @@index([customerId, createdAt])
+  @@map("customer_status_history")
 }
 
 model AuditLog {
