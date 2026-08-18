@@ -640,6 +640,11 @@ export async function finishVoiceSession(sessionId: string, status = "COMPLETED"
     hangupCause: status
   }).catch(() => undefined);
   await scheduleRetryForFinishedSession(sessionId).catch(() => undefined);
+  // Fase 3 cierre IA↔CRM: desenlace de negocio + resumen IA de vuelta al CRM.
+  // Fire-and-forget: el resumen puede tardar (LLM) y no debe bloquear el cierre.
+  import("./call-closure.service.js")
+    .then(({ closeCallBusinessOutcome }) => closeCallBusinessOutcome(session))
+    .catch(() => undefined);
   return session;
 }
 
