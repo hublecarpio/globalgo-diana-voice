@@ -113,6 +113,9 @@ export async function buildApp() {
     if (PUBLIC_ROUTES.has(path) || PUBLIC_PREFIXES.some((p) => path.startsWith(p))) return;
 
     if (WEBHOOK_PREFIXES.some((p) => path.startsWith(p))) {
+      // WhatsApp (Meta) no puede mandar headers custom: la ruta se autovalida
+      // (GET hub.verify_token / POST ?token=) — el gate la deja pasar.
+      if (path.startsWith("/webhooks/whatsapp")) return;
       // Webhooks: secreto compartido. Sin secreto configurado: fail-closed en
       // produccion, permitido en dev/test (flujos locales y suite legacy).
       const secret = env.RETELL_WEBHOOK_SECRET?.trim();
@@ -1349,6 +1352,41 @@ export async function buildApp() {
     if (!call?.debugTraceId) return { call };
     const logs = await prisma.systemLog.findMany({ where: { traceId: call.debugTraceId }, orderBy: { createdAt: "asc" } });
     return { call, logs };
+  });
+
+  // --- Fase 7: webhook de WhatsApp (Meta Cloud) --------------------------------
+  // GET = verificacion de Meta (hub.challenge). POST = mensajes entrantes; se
+  // valida con ?token=<WHATSAPP_VERIFY_TOKEN> en la URL del callback (Meta no
+  // manda headers custom). Sin token configurado: fail-closed en produccion.
+  app.get("/webhooks/whatsapp", async (request: any, reply) => {
+    const q = request.query ?? {};
+    const verifyToken = env.WHATSAPP_VERIFY_TOKEN?.trim();
+    if (!verifyToken) throw new HttpError(503, "Webhook WhatsApp no habilitado");
+    if (q["hub.mode"] === "subscribe" && q["hub.verify_token"] === verifyToken) {
+      return reply.send(q["hub.challenge"] ?? "");
+    }
+    throw new HttpError(403, "Verificacion invalida");
+  });
+
+  app.post("/webhooks/whatsapp", async (request: any) => {
+    const verifyToken = env.WHATSAPP_VERIFY_TOKEN?.trim();
+    if (!verifyToken) {
+      if (env.NODE_ENV === "production") throw new HttpError(503, "Webhook WhatsApp no habilitado");
+    } else if (request.query?.token !== verifyToken) {
+      throw new HttpError(401, "Webhook no autorizado");
+    }
+    const { parseMetaWebhook, persistInboundWhatsapp } = await import("./modules/whatsapp/whatsapp-inbound.service.js");
+    const messages = parseMetaWebhook(request.body);
+    let stored = 0;
+    for (const message of messages) {
+      const row = await persistInboundWhatsapp(message).catch((error) => {
+        app.log.warn({ error }, "whatsapp-inbound: persistencia fallo");
+        return null;
+      });
+      if (row) stored += 1;
+    }
+    // Meta espera 200 rapido; siempre respondemos ok.
+    return { received: messages.length, stored };
   });
 
   app.post("/webhooks/retell", async (request, reply) => {

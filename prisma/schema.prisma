@@ -382,6 +382,11 @@ model WhatsappMessage {
   callId            String?         @map("call_id") @db.Uuid
   promiseId         String?         @map("promise_id") @db.Uuid
   templateName      String          @map("template_name")
+  // Fase 7: direccion del mensaje. Antes el modelo era solo-saliente; INBOUND
+  // guarda las respuestas del cliente (webhook de Meta) con su texto.
+  direction         String          @default("OUTBOUND")
+  phoneFrom         String?         @map("phone_from")
+  body              String?
   phoneTo           String          @map("phone_to")
   payload           Json
   status            String
@@ -394,6 +399,7 @@ model WhatsappMessage {
   promise           PaymentPromise? @relation(fields: [promiseId], references: [id])
 
   @@index([customerId])
+  @@index([customerId, direction])
   @@map("whatsapp_messages")
 }
 

@@ -11,6 +11,7 @@ export interface TimelineEvent {
     | "promise_fulfilled"
     | "promise_broken"
     | "whatsapp"
+    | "whatsapp_in"
     | "escalation"
     | "note"
     | "status_change";
@@ -119,6 +120,18 @@ export function mergeTimelineEvents(sources: {
   }
 
   for (const w of sources.whatsapp) {
+    if (w.direction === "INBOUND") {
+      // Fase 7: respuesta del cliente por WhatsApp, con su texto.
+      events.push({
+        type: "whatsapp_in",
+        at: new Date(w.createdAt),
+        title: "WhatsApp recibido del cliente",
+        detail: w.body ?? null,
+        actor: null,
+        refId: w.id
+      });
+      continue;
+    }
     events.push({
       type: "whatsapp",
       at: new Date(w.createdAt),

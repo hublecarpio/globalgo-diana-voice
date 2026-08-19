@@ -40,6 +40,10 @@ const envSchema = z.object({
   // Solo apagar en emergencias o tests legacy (los tests nuevos lo cubren activado).
   API_AUTH_ENFORCED: envBoolean.default(true),
   RETELL_API_KEY: z.string().optional(),
+  // Fase 7 WhatsApp entrante: token de verificacion del webhook de Meta. El GET de
+  // verificacion lo compara con hub.verify_token; el POST exige ?token=<este valor>
+  // en la URL del callback. Sin configurar: fail-closed en produccion.
+  WHATSAPP_VERIFY_TOKEN: z.string().optional(),
   // Secreto compartido para webhooks /webhooks/retell y /retell/functions/*
   // (header x-webhook-secret). Sin configurar: en produccion se RECHAZAN (fail-closed);
   // en dev/test se permiten para no romper flujos locales.

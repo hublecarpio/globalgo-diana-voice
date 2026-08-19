@@ -1353,6 +1353,7 @@ const TL_ICONS: Record<string, typeof Phone> = {
   promise_fulfilled: CheckCircle2,
   promise_broken: AlertTriangle,
   whatsapp: MessageSquare,
+  whatsapp_in: MessageSquare,
   escalation: Headphones,
   note: FileText,
   status_change: Activity
@@ -1378,9 +1379,11 @@ function CustomerTimeline({ customerId }: { customerId: string }) {
     if (result && !result.error) { setNoteText(""); load(); }
   }
 
+  const replied = (events ?? []).some((e) => e.type === "whatsapp_in");
+
   return (
     <section className="detailBlock">
-      <h2>Historial de gestión</h2>
+      <h2>Historial de gestión {replied && <span className="pill stage1">Respondió por WhatsApp</span>}</h2>
       <div className="tlNoteForm">
         <input value={noteText} placeholder="Agregar nota de gestión..." onChange={(e) => setNoteText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") addNote(); }} />
         <button className="ghostButton" type="button" disabled={saving || !noteText.trim()} onClick={addNote}><Plus size={14} /> Nota</button>

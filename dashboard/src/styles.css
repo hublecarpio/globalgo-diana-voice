@@ -2737,3 +2737,4 @@ td input[type="checkbox"],
 /* === Fase 6: screen-pop del operador === */
 .screenPop { border: 2px solid var(--cian); }
 .screenPop > .panelHeader h2 { display: flex; align-items: center; gap: 8px; }
+.tl-whatsapp_in .tlIcon { background: var(--cian-bg); color: var(--cian); }
