@@ -43,6 +43,8 @@ export type RollupCounters = {
   effectiveContact: number;
   noAnswer: number;
   failed: number;
+  transferred: number;
+  abandoned: number;
   hangupEarly: number;
   hangupMid: number;
   hangupLate: number;
@@ -69,6 +71,8 @@ function emptyCounters(): RollupCounters {
     effectiveContact: 0,
     noAnswer: 0,
     failed: 0,
+    transferred: 0,
+    abandoned: 0,
     hangupEarly: 0,
     hangupMid: 0,
     hangupLate: 0,
@@ -154,6 +158,58 @@ export function aggregatePromises(rows: PromiseRow[]): Array<{ dims: RollupDims;
   return [...map.values()];
 }
 
+type AttemptRow = {
+  createdAt: Date;
+  campaignRunId: string | null;
+  dialResult: string;
+  answered: boolean;
+  transferred: boolean;
+  abandoned: boolean;
+  durationSeconds: number | null;
+};
+
+/**
+ * Fase 8: filas de CallAttempt -> deltas por (hora UTC, campaignRunId). Es el
+ * stream que por fin llena la dimension campaignRunId (el rollup de Call escribe
+ * campaignRunId=null, asi que NO hay doble conteo: las consultas globales filtran
+ * campaignRunId null y el ranking por campana agrupa el resto).
+ */
+export function aggregateAttempts(rows: AttemptRow[]): Array<{ dims: RollupDims; counters: RollupCounters }> {
+  const map = new Map<string, { dims: RollupDims; counters: RollupCounters }>();
+  for (const row of rows) {
+    if (!row.campaignRunId) continue; // sin campana no aporta a esta dimension
+    const bucketStart = truncateToHourUtc(row.createdAt);
+    const key = `${bucketStart.toISOString()}|${row.campaignRunId}`;
+    let entry = map.get(key);
+    if (!entry) {
+      entry = {
+        dims: { bucketStart, granularity: "HOUR", campaignRunId: row.campaignRunId, delinquencyStage: null, detectedProfile: null, agentId: null },
+        counters: emptyCounters()
+      };
+      map.set(key, entry);
+    }
+    const c = entry.counters;
+    c.dialed += 1;
+    if (row.answered) c.answered += 1;
+    if (row.transferred) c.transferred += 1;
+    if (row.abandoned) c.abandoned += 1;
+    if (row.dialResult === "NO_ANSWER") c.noAnswer += 1;
+    if (row.dialResult === "FAILED" || row.dialResult === "BUSY") c.failed += 1;
+    c.totalDurationSeconds += row.durationSeconds ?? 0;
+  }
+  return [...map.values()];
+}
+
+const ATTEMPT_SELECT = {
+  createdAt: true,
+  campaignRunId: true,
+  dialResult: true,
+  answered: true,
+  transferred: true,
+  abandoned: true,
+  durationSeconds: true
+} as const;
+
 const CALL_SELECT = {
   startedAt: true,
   createdAt: true,
@@ -195,6 +251,8 @@ async function applyDelta(dims: RollupDims, counters: RollupCounters, mode: "inc
       effectiveContact: { increment: counters.effectiveContact },
       noAnswer: { increment: counters.noAnswer },
       failed: { increment: counters.failed },
+      transferred: { increment: counters.transferred },
+      abandoned: { increment: counters.abandoned },
       hangupEarly: { increment: counters.hangupEarly },
       hangupMid: { increment: counters.hangupMid },
       hangupLate: { increment: counters.hangupLate },
@@ -255,6 +313,37 @@ export async function runRollupTick(): Promise<{ calls: number; promises: number
     }
     await setCursor("promises", promises[promises.length - 1].createdAt);
     promisesProcessed = promises.length;
+  }
+
+  // Fase 8 — attempts: un intento se ACTUALIZA varias veces (RINGING -> ANSWERED
+  // -> fin), asi que el delta incremental duplicaria conteos. En su lugar: se
+  // detectan los buckets (hora, campana) tocados desde el cursor y se RECOMPUTAN
+  // absolutos (mode "set"). Seguro: las filas con campaignRunId solo las escribe
+  // este stream (calls/promises escriben campaignRunId=null).
+  const attemptCursor = await getCursor("attempts");
+  const changed = await prisma.callAttempt.findMany({
+    where: { updatedAt: { gt: attemptCursor }, campaignRunId: { not: null } },
+    orderBy: { updatedAt: "asc" },
+    take: ROLLUP_BATCH,
+    select: { createdAt: true, campaignRunId: true, updatedAt: true }
+  });
+  if (changed.length > 0) {
+    const buckets = new Map<string, { bucketStart: Date; campaignRunId: string }>();
+    for (const row of changed) {
+      const bucketStart = truncateToHourUtc(row.createdAt);
+      buckets.set(`${bucketStart.toISOString()}|${row.campaignRunId}`, { bucketStart, campaignRunId: row.campaignRunId as string });
+    }
+    for (const { bucketStart, campaignRunId } of buckets.values()) {
+      const bucketEnd = new Date(bucketStart.getTime() + 3_600_000);
+      const rows = await prisma.callAttempt.findMany({
+        where: { campaignRunId, createdAt: { gte: bucketStart, lt: bucketEnd } },
+        select: { ...ATTEMPT_SELECT }
+      });
+      for (const { dims, counters } of aggregateAttempts(rows as unknown as AttemptRow[])) {
+        await applyDelta(dims, counters, "set");
+      }
+    }
+    await setCursor("attempts", changed[changed.length - 1].updatedAt);
   }
 
   return { calls: callsProcessed, promises: promisesProcessed };

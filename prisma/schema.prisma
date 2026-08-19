@@ -725,6 +725,9 @@ model MetricRollup {
   effectiveContact     Int      @default(0) @map("effective_contact")
   noAnswer             Int      @default(0) @map("no_answer")
   failed               Int      @default(0)
+  // Fase 8: metricas de campana desde CallAttempt (antes no se computaban).
+  transferred          Int      @default(0)
+  abandoned            Int      @default(0)
   hangupEarly          Int      @default(0) @map("hangup_early")
   hangupMid            Int      @default(0) @map("hangup_mid")
   hangupLate           Int      @default(0) @map("hangup_late")

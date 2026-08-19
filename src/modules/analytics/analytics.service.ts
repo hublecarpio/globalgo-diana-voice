@@ -51,6 +51,8 @@ export type KpiCounters = {
   effectiveContact: number;
   noAnswer: number;
   failed: number;
+  transferred: number;
+  abandoned: number;
   hangupEarly: number;
   hangupMid: number;
   hangupLate: number;
@@ -69,6 +71,8 @@ function zeroKpis(): KpiCounters {
     effectiveContact: 0,
     noAnswer: 0,
     failed: 0,
+    transferred: 0,
+    abandoned: 0,
     hangupEarly: 0,
     hangupMid: 0,
     hangupLate: 0,
@@ -83,18 +87,23 @@ function zeroKpis(): KpiCounters {
 
 type RollupWhere = {
   bucketStart?: { gte?: Date; lt?: Date; lte?: Date };
-  campaignRunId?: string;
+  campaignRunId?: string | null | { not: null };
   delinquencyStage?: number;
 };
 
-function buildRollupWhere(input: { from?: Date; to?: Date; campaignRunId?: string; stage?: number }): RollupWhere {
+function buildRollupWhere(input: { from?: Date; to?: Date; campaignRunId?: string; stage?: number; anyCampaign?: boolean }): RollupWhere {
   const where: RollupWhere = {};
   if (input.from || input.to) {
     where.bucketStart = {};
     if (input.from) where.bucketStart.gte = truncateToHourUtc(input.from);
     if (input.to) where.bucketStart.lte = input.to;
   }
+  // Fase 8: las filas por-campana provienen del stream de CallAttempt y las
+  // globales (campaignRunId null) del stream de Call. Sin filtro explicito se
+  // suma SOLO lo global para no contar dos veces la misma llamada.
   if (input.campaignRunId) where.campaignRunId = input.campaignRunId;
+  else if (input.anyCampaign) where.campaignRunId = { not: null };
+  else where.campaignRunId = null;
   if (typeof input.stage === "number") where.delinquencyStage = input.stage;
   return where;
 }
@@ -109,6 +118,8 @@ async function sumRollups(where: RollupWhere): Promise<KpiCounters> {
       effectiveContact: true,
       noAnswer: true,
       failed: true,
+      transferred: true,
+      abandoned: true,
       hangupEarly: true,
       hangupMid: true,
       hangupLate: true,
@@ -128,6 +139,8 @@ async function sumRollups(where: RollupWhere): Promise<KpiCounters> {
     effectiveContact: Number(s.effectiveContact ?? 0),
     noAnswer: Number(s.noAnswer ?? 0),
     failed: Number(s.failed ?? 0),
+    transferred: Number(s.transferred ?? 0),
+    abandoned: Number(s.abandoned ?? 0),
     hangupEarly: Number(s.hangupEarly ?? 0),
     hangupMid: Number(s.hangupMid ?? 0),
     hangupLate: Number(s.hangupLate ?? 0),
@@ -222,6 +235,9 @@ export async function getDistribution(input: { dimension: string; from?: Date; t
 export type CampaignKpiRow = {
   campaignRunId: string | null;
   dialed: number;
+  answered: number;
+  transferred: number;
+  abandoned: number;
   effectiveContact: number;
   promisesCount: number;
   promisedAmount: number;
@@ -238,13 +254,16 @@ export async function getKpisByCampaign(input: { from?: Date; to?: Date } = {}):
     try {
       const rows = (await (prisma.metricRollup.groupBy as any)({
         by: ["campaignRunId"],
-        where: buildRollupWhere(input),
-        _sum: { dialed: true, effectiveContact: true, promisesCount: true, promisedAmount: true, recoveredAmount: true }
+        where: buildRollupWhere({ ...input, anyCampaign: true }),
+        _sum: { dialed: true, answered: true, transferred: true, abandoned: true, effectiveContact: true, promisesCount: true, promisedAmount: true, recoveredAmount: true }
       })) as Array<{ campaignRunId: string | null; _sum: Record<string, unknown> }>;
       return rows
         .map((row) => ({
           campaignRunId: row.campaignRunId ?? null,
           dialed: Number(row._sum?.dialed ?? 0),
+          answered: Number(row._sum?.answered ?? 0),
+          transferred: Number(row._sum?.transferred ?? 0),
+          abandoned: Number(row._sum?.abandoned ?? 0),
           effectiveContact: Number(row._sum?.effectiveContact ?? 0),
           promisesCount: Number(row._sum?.promisesCount ?? 0),
           promisedAmount: Number(row._sum?.promisedAmount ?? 0),

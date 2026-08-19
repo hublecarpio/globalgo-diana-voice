@@ -269,6 +269,32 @@ export async function markEndedBySession(
     },
     "markEndedBySession"
   );
+  await maybeFinishCampaignRun(sessionId);
+}
+
+/**
+ * Fase 8: cierra el CampaignRun cuando TODOS sus intentos terminaron (antes
+ * markCampaignRunDone existia pero nadie lo invocaba y los runs quedaban
+ * RUNNING para siempre). Terminal = endedAt fijado o dialResult terminal.
+ */
+export async function maybeFinishCampaignRun(sessionId: string): Promise<void> {
+  try {
+    const attempt = await prisma.callAttempt.findFirst({
+      where: { sessionId },
+      select: { campaignRunId: true }
+    });
+    if (!attempt?.campaignRunId) return;
+    const pending = await prisma.callAttempt.count({
+      where: {
+        campaignRunId: attempt.campaignRunId,
+        endedAt: null,
+        dialResult: { notIn: TERMINAL_RESULTS }
+      }
+    });
+    if (pending === 0) await markCampaignRunDone(attempt.campaignRunId);
+  } catch (error) {
+    logger.warn({ error, sessionId }, "callcenter audit: maybeFinishCampaignRun fallo");
+  }
 }
 
 /**
@@ -292,6 +318,8 @@ export async function applyAmiOutcomeBySession(
       where: input.dialResult ? { sessionId, dialResult: { notIn: TERMINAL_RESULTS } } : { sessionId },
       data
     });
+    // Desenlace terminal via AMI (NO_ANSWER/BUSY/FAILED): puede ser el ultimo del run.
+    if (input.dialResult) await maybeFinishCampaignRun(sessionId);
   } catch (error) {
     logger.warn({ error, sessionId }, "callcenter audit: applyAmiOutcomeBySession fallo");
   }
