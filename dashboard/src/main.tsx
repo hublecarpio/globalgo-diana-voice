@@ -1342,18 +1342,90 @@ function RecordingActions({ sessionId }: { sessionId: string }) {
   );
 }
 
+// Fase 4: timeline consolidado del cliente (un solo stream cronológico).
+type TlEvent = { type: string; at: string; title: string; detail: string | null; actor: string | null; refId: string };
+
+const TL_ICONS: Record<string, typeof Phone> = {
+  call: Phone,
+  call_attempt: Phone,
+  promise: Wallet,
+  promise_fulfilled: CheckCircle2,
+  promise_broken: AlertTriangle,
+  whatsapp: MessageSquare,
+  escalation: Headphones,
+  note: FileText,
+  status_change: Activity
+};
+
+function CustomerTimeline({ customerId }: { customerId: string }) {
+  const [events, setEvents] = React.useState<TlEvent[] | null>(null);
+  const [noteText, setNoteText] = React.useState("");
+  const [saving, setSaving] = React.useState(false);
+
+  const load = React.useCallback(() => {
+    getJson<{ events: TlEvent[] } | null>(`/customers/${customerId}/timeline`, null).then((data) => {
+      setEvents(data?.events ?? []);
+    });
+  }, [customerId]);
+  React.useEffect(() => { setEvents(null); load(); }, [load]);
+
+  async function addNote() {
+    if (!noteText.trim()) return;
+    setSaving(true);
+    const result = await postJson<any>(`/customers/${customerId}/notes`, { body: noteText.trim() }, null);
+    setSaving(false);
+    if (result && !result.error) { setNoteText(""); load(); }
+  }
+
+  return (
+    <section className="detailBlock">
+      <h2>Historial de gestión</h2>
+      <div className="tlNoteForm">
+        <input value={noteText} placeholder="Agregar nota de gestión..." onChange={(e) => setNoteText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") addNote(); }} />
+        <button className="ghostButton" type="button" disabled={saving || !noteText.trim()} onClick={addNote}><Plus size={14} /> Nota</button>
+      </div>
+      {events === null ? (
+        <p className="muted">Cargando historial...</p>
+      ) : events.length === 0 ? (
+        <p className="muted">Sin eventos de gestión todavía.</p>
+      ) : (
+        <div className="tlList">
+          {events.slice(0, 50).map((e) => {
+            const Icon = TL_ICONS[e.type] ?? Activity;
+            return (
+              <article key={`${e.type}-${e.refId}-${e.at}`} className={`tlItem tl-${e.type}`}>
+                <span className="tlIcon"><Icon size={14} /></span>
+                <div>
+                  <strong>{e.title}</strong>
+                  {e.detail && <p>{e.detail}</p>}
+                  <small className="muted">{dateTimeLabel(e.at)}{e.actor ? ` · ${e.actor}` : ""}</small>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function DetailDrawer({ title, data, onClose }: { title: string; data: any; onClose: () => void }) {
   if (!data) return null;
+  // Fila de cliente: tiene DNI + tramo (las llamadas/promesas no).
+  const isCustomer = Boolean(data.dni && data.delinquencyStage !== undefined && data.turns === undefined);
   const sessionId: string | null = (data.turns !== undefined || data.direction !== undefined || data.channelId !== undefined) && data.id ? data.id : (data.sessionId ?? null);
   const transcript = data.transcript ?? data.call?.transcript;
   const aiSummary = data.summary ?? data.call?.summary;
   const summaryItems = [
     ["Cliente", data.fullName ?? data.customer?.fullName ?? data.call?.customer?.fullName],
-    ["Codigo", data.code],
-    ["Suscripcion", data.subscriptionId],
+    ["DNI", data.dni],
+    ["Codigo", data.code ?? data.externalId],
+    ["Financiamiento", data.financingId],
     ["Correo", data.email],
     ["Telefono", data.phonePrimary],
-    ["Cuotas en mora", data.overdueInstallments],
+    ["Cuotas en mora", data.overdueInstallments ?? data.currentOverdueInstallments],
+    ["Ultimo pago", data.lastPaymentDate ? dateLabel(data.lastPaymentDate) : undefined],
+    ["Proximo compromiso", data.nextPromiseDate ? dateLabel(data.nextPromiseDate) : undefined],
     ["Resultado", data.callResult ?? data.status ?? data.collectionStatus],
     ["Intencion", data.detectedIntent ?? data.reason],
     ["Perfil", data.detectedProfile ?? data.priority],
@@ -1368,6 +1440,7 @@ function DetailDrawer({ title, data, onClose }: { title: string; data: any; onCl
       <div className="detailSummary">{summaryItems.map(([label, value]) => <div key={label}><strong>{label}</strong><span>{String(value)}</span></div>)}</div>
       {aiSummary && <section className="detailBlock"><h2>Resumen IA</h2><p>{aiSummary}</p></section>}
       {transcript && <section className="detailBlock"><h2>Conversacion</h2><p>{transcript}</p></section>}
+      {isCustomer && <CustomerTimeline customerId={data.id} />}
       {sessionId && <RecordingActions sessionId={sessionId} />}
     </aside>
   );

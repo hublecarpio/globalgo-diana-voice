@@ -829,15 +829,34 @@ export async function buildApp() {
 
   app.get("/customers/:id/timeline", async (request) => {
     const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
-    const [calls, promises, whatsapp, escalations, notes, statusHistory] = await Promise.all([
-      prisma.call.findMany({ where: { customerId: id }, orderBy: { createdAt: "desc" } }),
+    const [calls, attempts, promises, whatsapp, escalations, notes, statusHistory] = await Promise.all([
+      prisma.call.findMany({ where: { customerId: id }, orderBy: { createdAt: "desc" }, take: 200 }),
+      prisma.callAttempt.findMany({ where: { customerId: id }, orderBy: { createdAt: "desc" }, take: 200 }),
       prisma.paymentPromise.findMany({ where: { customerId: id }, orderBy: { createdAt: "desc" } }),
       prisma.whatsappMessage.findMany({ where: { customerId: id }, orderBy: { createdAt: "desc" } }),
       prisma.humanEscalation.findMany({ where: { customerId: id }, orderBy: { createdAt: "desc" } }),
       prisma.customerNote.findMany({ where: { customerId: id }, orderBy: { createdAt: "desc" }, take: 100 }),
       prisma.customerStatusHistory.findMany({ where: { customerId: id }, orderBy: { createdAt: "desc" }, take: 100 })
     ]);
-    return { calls, promises, whatsapp, escalations, notes, statusHistory };
+    // Fase 4: stream cronologico unico ("events") ademas de los arrays crudos.
+    const authorIds = [
+      ...new Set([...notes.map((n) => n.authorId), ...statusHistory.map((s) => s.changedBy)].filter(Boolean))
+    ] as string[];
+    const authors = authorIds.length
+      ? await prisma.user.findMany({ where: { id: { in: authorIds } }, select: { id: true, name: true } })
+      : [];
+    const { mergeTimelineEvents } = await import("./modules/customers/customer-timeline.service.js");
+    const events = mergeTimelineEvents({
+      calls,
+      attempts,
+      promises,
+      whatsapp,
+      escalations,
+      notes,
+      statusHistory,
+      userNames: new Map(authors.map((a) => [a.id, a.name]))
+    });
+    return { events, calls, promises, whatsapp, escalations, notes, statusHistory };
   });
 
   app.post("/campaigns", async (request) => {
