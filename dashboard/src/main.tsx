@@ -1417,7 +1417,7 @@ function FichaField({ label, value }: { label: string; value: React.ReactNode })
   return <div className="fichaField"><small className="muted">{label}</small><strong>{value}</strong></div>;
 }
 
-function CustomerFichaView({ customerId, onBack }: { customerId: string; onBack: () => void }) {
+function CustomerFichaView({ customerId, onBack, compact = false }: { customerId: string; onBack: () => void; compact?: boolean }) {
   const [customer, setCustomer] = React.useState<Row | null>(null);
   const [notFound, setNotFound] = React.useState(false);
   const [calling, setCalling] = React.useState(false);
@@ -1445,16 +1445,20 @@ function CustomerFichaView({ customerId, onBack }: { customerId: string; onBack:
     setCallMsg({ ok: true, text: "DIANA está llamando al cliente." });
   }
 
+  // En modo compact (screen-pop del operador) la ficha se incrusta dentro de
+  // otra vista: sin <main> propio.
+  const Wrap = compact ? React.Fragment : (props: { children: React.ReactNode }) => <main className="content">{props.children}</main>;
+
   if (notFound) {
-    return <main className="content"><section className="panel fullPanel"><div className="panelHeader"><h2>Cliente no encontrado</h2><button className="ghostButton" type="button" onClick={onBack}>Volver</button></div></section></main>;
+    return <Wrap><section className="panel fullPanel"><div className="panelHeader"><h2>Cliente no encontrado</h2>{!compact && <button className="ghostButton" type="button" onClick={onBack}>Volver</button>}</div></section></Wrap>;
   }
   if (!customer) {
-    return <main className="content"><section className="panel fullPanel"><p className="muted">Cargando ficha...</p></section></main>;
+    return <Wrap><section className="panel fullPanel"><p className="muted">Cargando ficha...</p></section></Wrap>;
   }
 
   const blocked = Boolean(customer.doNotCall || customer.askedIfRobot);
   return (
-    <main className="content">
+    <Wrap>
       <section className="panel fullPanel">
         <div className="panelHeader">
           <div>
@@ -1465,12 +1469,14 @@ function CustomerFichaView({ customerId, onBack }: { customerId: string; onBack:
               {blocked && <> <span className="pill stage4">No llamar</span></>}
             </p>
           </div>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button className="primaryButton" type="button" onClick={callWithDiana} disabled={calling || blocked}>
-              <Phone size={15} /> {calling ? "Llamando..." : "Llamar con DIANA"}
-            </button>
-            <button className="ghostButton" type="button" onClick={onBack}>Volver</button>
-          </div>
+          {!compact && (
+            <div style={{ display: "flex", gap: 8 }}>
+              <button className="primaryButton" type="button" onClick={callWithDiana} disabled={calling || blocked}>
+                <Phone size={15} /> {calling ? "Llamando..." : "Llamar con DIANA"}
+              </button>
+              <button className="ghostButton" type="button" onClick={onBack}>Volver</button>
+            </div>
+          )}
         </div>
         {callMsg && <p className={callMsg.ok ? "formMessage ok" : "formMessage bad"}>{callMsg.text}</p>}
 
@@ -1507,7 +1513,7 @@ function CustomerFichaView({ customerId, onBack }: { customerId: string; onBack:
 
         <CustomerTimeline customerId={customerId} />
       </section>
-    </main>
+    </Wrap>
   );
 }
 
@@ -1794,8 +1800,10 @@ function OperatorsView() {
 }
 
 // Vista del propio operador (rol OPERADOR): conectar/pausar/desconectar de la cola.
+type AgentActiveCall = { sessionId: string; connectedAt: string; customerId: string | null; customerName: string | null };
+
 function AgentMeView() {
-  const [me, setMe] = React.useState<Operator | null>(null);
+  const [me, setMe] = React.useState<(Operator & { activeCall?: AgentActiveCall | null }) | null>(null);
   const [busy, setBusy] = React.useState(false);
   const [note, setNote] = React.useState<string>("");
 
@@ -1803,7 +1811,13 @@ function AgentMeView() {
     const data = await getJson<any>("/agents/me", null);
     if (data && !data.error) setMe(data);
   }
-  React.useEffect(() => { load(); }, []);
+  // Fase 6 screen-pop: sondear cada 4s; cuando la cola le asigna una llamada,
+  // la ficha del cliente aparece sola en pantalla.
+  React.useEffect(() => {
+    load();
+    const timer = window.setInterval(load, 4000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   async function setState(state: "READY" | "PAUSED" | "LOGGED_OUT") {
     setBusy(true);
@@ -1835,6 +1849,22 @@ function AgentMeView() {
           </>
         )}
       </section>
+
+      {/* Fase 6: screen-pop — llamada en curso asignada por la cola */}
+      {me?.activeCall && (
+        <section className="panel fullPanel screenPop">
+          <div className="panelHeader">
+            <div>
+              <h2><Phone size={16} /> Llamada en curso{me.activeCall.customerName ? ` · ${me.activeCall.customerName}` : ""}</h2>
+              <p className="muted">Conectada {dateTimeLabel(me.activeCall.connectedAt)} · la información del cliente está abajo.</p>
+            </div>
+            <span className="pill stage1">EN LLAMADA</span>
+          </div>
+          {me.activeCall.customerId
+            ? <CustomerFichaView customerId={me.activeCall.customerId} onBack={() => undefined} compact />
+            : <p className="muted">Cliente no identificado para esta llamada.</p>}
+        </section>
+      )}
     </main>
   );
 }

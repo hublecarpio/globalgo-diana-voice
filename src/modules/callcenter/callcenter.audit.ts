@@ -196,6 +196,27 @@ export async function markAnsweredBySession(sessionId: string): Promise<void> {
   );
 }
 
+/**
+ * Fase 6: la cola conecto a un operador humano con la llamada. Persiste QUE
+ * agente atendio (assignedAgentId, antes siempre NULL) + agentConnectedAt.
+ * El agente se resuelve por su telefono (Interface Local/<phone>@...).
+ */
+export async function markAgentConnectedBySession(sessionId: string, agentPhone: string): Promise<void> {
+  try {
+    const agent = await prisma.agent.findUnique({ where: { phoneNumber: agentPhone }, select: { id: true } });
+    await prisma.callAttempt.updateMany({
+      where: { sessionId },
+      data: {
+        agentConnectedAt: new Date(),
+        operatorAnswered: true,
+        ...(agent ? { assignedAgentId: agent.id } : {})
+      }
+    });
+  } catch (error) {
+    logger.warn({ error, sessionId, agentPhone }, "callcenter audit: markAgentConnectedBySession fallo");
+  }
+}
+
 /** Redirect al operador ejecutado: guarda si se transfirio y el resultado. */
 export async function markTransferredBySession(
   sessionId: string,

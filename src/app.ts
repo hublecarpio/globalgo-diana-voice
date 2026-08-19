@@ -304,9 +304,32 @@ export async function buildApp() {
   });
 
   // Presencia del propio operador (login / pausa / logout de la cola).
-  app.get("/agents/me", { preHandler: [(app as any).authenticate] }, async (request: any) =>
-    wrapOperator(() => getOwnPresence(request.user.sub))
-  );
+  // Fase 6: incluye la llamada ACTIVA que la cola le asigno (screen-pop): el
+  // frontend del operador la sondea y abre la ficha del cliente automaticamente.
+  app.get("/agents/me", { preHandler: [(app as any).authenticate] }, async (request: any) => {
+    const me = await wrapOperator(() => getOwnPresence(request.user.sub));
+    let activeCall: null | { sessionId: string; connectedAt: string; customerId: string | null; customerName: string | null } = null;
+    if (me.phoneNumber) {
+      const { getAgentActiveCall } = await import("./modules/operators/agent-screen.service.js");
+      const active = await getAgentActiveCall(me.phoneNumber);
+      if (active) {
+        const session = await prisma.voiceSession.findUnique({
+          where: { id: active.sessionId },
+          select: { status: true, customer: { select: { id: true, fullName: true } } }
+        });
+        // Solo mostrar si la sesion sigue viva (guard extra ante eventos perdidos).
+        if (session && session.status === "ACTIVE") {
+          activeCall = {
+            sessionId: active.sessionId,
+            connectedAt: active.connectedAt,
+            customerId: session.customer?.id ?? null,
+            customerName: session.customer?.fullName ?? null
+          };
+        }
+      }
+    }
+    return { ...me, activeCall };
+  });
 
   app.post("/agents/me/presence", { preHandler: [(app as any).authenticate] }, async (request: any) => {
     const body = z

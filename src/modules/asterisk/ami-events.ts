@@ -3,7 +3,13 @@ import { env } from "../../config/env.js";
 import { logger } from "../../config/logger.js";
 import { connectAmiEventStream } from "./ami.client.js";
 import type { DialResult } from "../callcenter/callcenter.audit.js";
-import { applyAmiOutcomeBySession } from "../callcenter/callcenter.audit.js";
+import { applyAmiOutcomeBySession, markAgentConnectedBySession } from "../callcenter/callcenter.audit.js";
+import {
+  clearAgentActiveCall,
+  clearAgentActiveCallBySession,
+  extractPhoneFromQueueInterface,
+  setAgentActiveCall
+} from "../operators/agent-screen.service.js";
 
 /**
  * Listener AMI persistente de SOLO LECTURA (Task 2b): una conexion dedicada con
@@ -102,10 +108,33 @@ export async function handleAmiEvent(event: Record<string, string>): Promise<voi
     return;
   }
 
+  if (type === "agentconnect") {
+    // Fase 6 screen-pop: app_queue conecto al caller con un miembro de la cola.
+    // Interface = Local/<telefono>@diana-agent-dial/n -> operador; channel = caller.
+    const phone = extractPhoneFromQueueInterface(event["interface"] ?? event["membername"]);
+    const sessionId = state.channelToSession.get(channel ?? "");
+    if (phone && sessionId) {
+      await setAgentActiveCall(phone, sessionId);
+      await markAgentConnectedBySession(sessionId, phone);
+    }
+    return;
+  }
+
+  if (type === "agentcomplete") {
+    // Fin del puente caller<->operador: la pantalla del operador vuelve a reposo.
+    const phone = extractPhoneFromQueueInterface(event["interface"] ?? event["membername"]);
+    if (phone) await clearAgentActiveCall(phone);
+    return;
+  }
+
   if (type === "hangup") {
     if (!channel) return;
     const sessionId = state.channelToSession.get(channel);
-    if (sessionId) await applyAmiOutcomeBySession(sessionId, { hangupCause: hangupCauseText(event) });
+    if (sessionId) {
+      await applyAmiOutcomeBySession(sessionId, { hangupCause: hangupCauseText(event) });
+      // Si esta llamada estaba en pantalla de algun operador, limpiarla.
+      await clearAgentActiveCallBySession(sessionId).catch(() => undefined);
+    }
     state.channelToSession.delete(channel);
     return;
   }
