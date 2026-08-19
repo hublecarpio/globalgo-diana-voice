@@ -661,7 +661,7 @@ function ExternalCustomersView({ customers, select, prepareCustomer }: { custome
   </section>;
 }
 
-function CustomersView({ customers, asteriskStatus, select, refresh, setActiveCustomerId, selectedCustomerIds, setSelectedCustomerIds, openCampaigns }: { customers: Row[]; asteriskStatus: any; select: (row: Row) => void; refresh: () => Promise<void> | void; setActiveCustomerId: (value: string) => void; selectedCustomerIds: string[]; setSelectedCustomerIds: React.Dispatch<React.SetStateAction<string[]>>; openCampaigns: () => void }) {
+function CustomersView({ customers, asteriskStatus, select, refresh, setActiveCustomerId, selectedCustomerIds, setSelectedCustomerIds, openCampaigns, openFicha }: { customers: Row[]; asteriskStatus: any; select: (row: Row) => void; refresh: () => Promise<void> | void; setActiveCustomerId: (value: string) => void; selectedCustomerIds: string[]; setSelectedCustomerIds: React.Dispatch<React.SetStateAction<string[]>>; openCampaigns: () => void; openFicha: (id: string) => void }) {
   const [tab, setTab] = React.useState<"registered" | "source">("source");
   const [showForm, setShowForm] = React.useState(false);
   const [form, setForm] = React.useState<CustomerForm>(emptyCustomerForm);
@@ -733,7 +733,8 @@ function CustomersView({ customers, asteriskStatus, select, refresh, setActiveCu
 
   function selectCustomer(row: Row) {
     setActiveCustomerId(row.id);
-    select(row);
+    // Fase 5: clic en la fila abre la ficha central (/clientes/:id), no el drawer.
+    openFicha(row.id);
   }
 
   function toggleCustomer(id: string) {
@@ -1409,6 +1410,107 @@ function CustomerTimeline({ customerId }: { customerId: string }) {
   );
 }
 
+// Fase 5: ficha central del cliente — Identidad / Financiamiento / Cobranza /
+// Comunicaciones + timeline, como página propia (/clientes/:id).
+function FichaField({ label, value }: { label: string; value: React.ReactNode }) {
+  if (value === undefined || value === null || value === "") return null;
+  return <div className="fichaField"><small className="muted">{label}</small><strong>{value}</strong></div>;
+}
+
+function CustomerFichaView({ customerId, onBack }: { customerId: string; onBack: () => void }) {
+  const [customer, setCustomer] = React.useState<Row | null>(null);
+  const [notFound, setNotFound] = React.useState(false);
+  const [calling, setCalling] = React.useState(false);
+  const [callMsg, setCallMsg] = React.useState<{ ok: boolean; text: string } | null>(null);
+
+  React.useEffect(() => {
+    setCustomer(null);
+    setNotFound(false);
+    getJson<Row | null>(`/customers/${customerId}`, null).then((data) => {
+      if (data && (data as any).id) setCustomer(data);
+      else setNotFound(true);
+    });
+  }, [customerId]);
+
+  async function callWithDiana() {
+    if (!customer) return;
+    setCalling(true);
+    setCallMsg(null);
+    const result = await postJson<any>("/voice/calls/originate", { customerId }, null);
+    setCalling(false);
+    if (result?.error || !result?.session?.id) {
+      setCallMsg({ ok: false, text: result?.message ?? "No se pudo iniciar la llamada." });
+      return;
+    }
+    setCallMsg({ ok: true, text: "DIANA está llamando al cliente." });
+  }
+
+  if (notFound) {
+    return <main className="content"><section className="panel fullPanel"><div className="panelHeader"><h2>Cliente no encontrado</h2><button className="ghostButton" type="button" onClick={onBack}>Volver</button></div></section></main>;
+  }
+  if (!customer) {
+    return <main className="content"><section className="panel fullPanel"><p className="muted">Cargando ficha...</p></section></main>;
+  }
+
+  const blocked = Boolean(customer.doNotCall || customer.askedIfRobot);
+  return (
+    <main className="content">
+      <section className="panel fullPanel">
+        <div className="panelHeader">
+          <div>
+            <h2>{customer.fullName}</h2>
+            <p className="muted">
+              <span className={`pill stage${customer.delinquencyStage}`}>Tramo {customer.delinquencyStage}</span>{" "}
+              <span className="pill stage2">{statusLabel(customer.collectionStatus)}</span>
+              {blocked && <> <span className="pill stage4">No llamar</span></>}
+            </p>
+          </div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button className="primaryButton" type="button" onClick={callWithDiana} disabled={calling || blocked}>
+              <Phone size={15} /> {calling ? "Llamando..." : "Llamar con DIANA"}
+            </button>
+            <button className="ghostButton" type="button" onClick={onBack}>Volver</button>
+          </div>
+        </div>
+        {callMsg && <p className={callMsg.ok ? "formMessage ok" : "formMessage bad"}>{callMsg.text}</p>}
+
+        <div className="fichaGrid">
+          <section className="fichaBlock">
+            <h3>Identidad</h3>
+            <FichaField label="DNI" value={customer.dni} />
+            <FichaField label="Teléfono" value={customer.phonePrimary} />
+            <FichaField label="Teléfono 2" value={customer.phoneSecondary} />
+            <FichaField label="WhatsApp" value={customer.phoneWhatsapp} />
+            <FichaField label="Vehículo" value={customer.vehicleModel} />
+            <FichaField label="Código externo" value={customer.externalId} />
+          </section>
+          <section className="fichaBlock">
+            <h3>Financiamiento</h3>
+            <FichaField label="ID financiamiento" value={customer.financingId ?? "—"} />
+            <FichaField label="Desembolso" value={customer.disbursementDate ? dateLabel(customer.disbursementDate) : "—"} />
+            <FichaField label="Monto financiado" value={customer.totalFinancedAmount ? money(customer.totalFinancedAmount) : "—"} />
+            <FichaField label="Cuotas pagadas" value={customer.installmentsTotal ? `${customer.installmentsPaid ?? 0} de ${customer.installmentsTotal}` : "—"} />
+            <FichaField label="Cuota semanal" value={money(customer.weeklyInstallmentAmount)} />
+          </section>
+          <section className="fichaBlock">
+            <h3>Cobranza</h3>
+            <FichaField label="Deuda vencida" value={money(customer.totalOverdueAmount)} />
+            <FichaField label="Cuotas en mora" value={customer.currentOverdueInstallments} />
+            <FichaField label="Último pago" value={customer.lastPaymentDate ? dateLabel(customer.lastPaymentDate) : "—"} />
+            <FichaField label="Último compromiso" value={customer.lastPromiseDate ? dateLabel(customer.lastPromiseDate) : "—"} />
+            <FichaField label="Próximo compromiso" value={customer.nextPromiseDate ? dateLabel(customer.nextPromiseDate) : "—"} />
+            <FichaField label="Promesas incumplidas" value={customer.brokenPromisesCount} />
+            <FichaField label="Última llamada" value={customer.lastCallAt ? dateTimeLabel(customer.lastCallAt) : "—"} />
+            <FichaField label="Próxima acción" value={statusLabel(customer.nextAction)} />
+          </section>
+        </div>
+
+        <CustomerTimeline customerId={customerId} />
+      </section>
+    </main>
+  );
+}
+
 function DetailDrawer({ title, data, onClose }: { title: string; data: any; onClose: () => void }) {
   if (!data) return null;
   // Fila de cliente: tiene DNI + tramo (las llamadas/promesas no).
@@ -1871,15 +1973,24 @@ function App() {
     const raw = localStorage.getItem("diana-session");
     return raw ? JSON.parse(raw) as Session : null;
   });
-  const [view, setView] = React.useState<View>(() => pathToView(window.location.pathname) ?? "dashboard");
+  const fichaPathId = (path: string) => /^\/clientes\/([0-9a-f-]{36})$/.exec(path)?.[1] ?? null;
+  const [view, setView] = React.useState<View>(() =>
+    fichaPathId(window.location.pathname) ? "customers" : pathToView(window.location.pathname) ?? "dashboard"
+  );
+  // Fase 5: ficha central del cliente (/clientes/:id) dentro de la vista customers.
+  const [fichaId, setFichaId] = React.useState<string | null>(() => fichaPathId(window.location.pathname));
   const [summary, setSummary] = React.useState<Summary>({});
   // Rutas reales: la URL refleja la vista, y Atras/Adelante del navegador funcionan.
   React.useEffect(() => {
-    const path = viewPaths[view] ?? "/";
+    const path = view === "customers" && fichaId ? `/clientes/${fichaId}` : viewPaths[view] ?? "/";
     if (window.location.pathname !== path) window.history.pushState({}, "", path);
-  }, [view]);
+  }, [view, fichaId]);
   React.useEffect(() => {
-    const onPop = () => setView(pathToView(window.location.pathname) ?? "dashboard");
+    const onPop = () => {
+      const id = fichaPathId(window.location.pathname);
+      setFichaId(id);
+      setView(id ? "customers" : pathToView(window.location.pathname) ?? "dashboard");
+    };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
@@ -2043,7 +2154,7 @@ function App() {
     <main className="appShell">
       <aside className="sidebar">
         <div className="brand"><span className="mk"><img src={logo} alt="Global Go" /></span><div><strong>DIANA</strong><small>Global Go</small></div></div>
-        <nav>{visibleNavItems(session?.user.role).map((item) => { const Icon = item.icon; return <button key={item.view} className={view === item.view ? "active" : ""} onClick={() => { setView(item.view); setSelected(null); }} type="button"><Icon size={18} /> {item.label}</button>; })}</nav>
+        <nav>{visibleNavItems(session?.user.role).map((item) => { const Icon = item.icon; return <button key={item.view} className={view === item.view ? "active" : ""} onClick={() => { setView(item.view); setSelected(null); setFichaId(null); }} type="button"><Icon size={18} /> {item.label}</button>; })}</nav>
         <div className="sideFooter"><Headphones size={18} /><div><strong>Supervisor</strong><small>cola humana activa</small></div></div>
       </aside>
       <section className="content">
@@ -2052,7 +2163,9 @@ function App() {
         {view === "analytics" && <AnalyticsView />}
         {view === "demo" && <DemoView customers={customers} campaigns={campaigns} scenarios={scenarios} selectedCustomerId={selectedCustomerId} setSelectedCustomerId={setSelectedCustomerId} selectedScenario={selectedScenario} setSelectedScenario={setSelectedScenario} runDemo={runDemo} demoResult={demoResult} running={runningDemo} />}
         {view === "voice" && <VoiceView customers={customers} voiceConfig={voiceConfig} voiceSessions={voiceSessions} roles={roles} openAiStatus={openAiStatus} selectedCustomerId={selectedCustomerId} setSelectedCustomerId={setSelectedCustomerId} voiceText={voiceText} setVoiceText={setVoiceText} runVoiceDemo={runVoiceDemo} runRealCall={runRealCall} checkOpenAi={checkOpenAi} voiceResult={voiceResult} running={runningVoice} select={setSelected} />}
-        {view === "customers" && <CustomersView customers={customers} asteriskStatus={asteriskStatus} select={setSelected} refresh={refresh} setActiveCustomerId={setSelectedCustomerId} selectedCustomerIds={selectedCustomerIds} setSelectedCustomerIds={setSelectedCustomerIds} openCampaigns={() => setView("campaigns")} />}
+        {view === "customers" && (fichaId
+          ? <CustomerFichaView customerId={fichaId} onBack={() => setFichaId(null)} />
+          : <CustomersView customers={customers} asteriskStatus={asteriskStatus} select={setSelected} refresh={refresh} setActiveCustomerId={setSelectedCustomerId} selectedCustomerIds={selectedCustomerIds} setSelectedCustomerIds={setSelectedCustomerIds} openCampaigns={() => setView("campaigns")} openFicha={setFichaId} />)}
         {view === "campaigns" && <CampaignsView campaigns={campaigns} customers={customers} selectedCustomerIds={selectedCustomerIds} setSelectedCustomerIds={setSelectedCustomerIds} select={setSelected} refresh={refresh} openOperation={() => setView("dialer")} />}
         {view === "dialer" && <DialerView campaigns={campaigns} dialerQueue={dialerQueue} actionResult={dialerActionResult} running={runningCampaignId} runNext={runCampaignNext} runBatch={runCampaignBatch} select={setSelected} />}
         {view === "voicecfg" && <VoiceSettingsView session={session} />}
