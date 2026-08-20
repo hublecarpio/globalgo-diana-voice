@@ -44,6 +44,9 @@ const envSchema = z.object({
   // verificacion lo compara con hub.verify_token; el POST exige ?token=<este valor>
   // en la URL del callback. Sin configurar: fail-closed en produccion.
   WHATSAPP_VERIFY_TOKEN: z.string().optional(),
+  // WhatsApp entrante VIA CHATWOOT (la via real del cliente): Chatwoot reenvia
+  // message_created a /webhooks/chatwoot?token=<este valor>. Fail-closed en prod.
+  CHATWOOT_WEBHOOK_TOKEN: z.string().optional(),
   // Secreto compartido para webhooks /webhooks/retell y /retell/functions/*
   // (header x-webhook-secret). Sin configurar: en produccion se RECHAZAN (fail-closed);
   // en dev/test se permiten para no romper flujos locales.

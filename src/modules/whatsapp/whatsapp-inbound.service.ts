@@ -13,6 +13,15 @@ export interface InboundWhatsapp {
   timestamp?: string;
 }
 
+/** Meta manda epoch en segundos; Chatwoot fecha ISO. Invalido -> ahora. */
+function parseTimestamp(value?: string): Date {
+  if (!value) return new Date();
+  const asNumber = Number(value);
+  if (Number.isFinite(asNumber) && asNumber > 1_000_000_000) return new Date(asNumber * 1000);
+  const asDate = new Date(value);
+  return Number.isNaN(asDate.getTime()) ? new Date() : asDate;
+}
+
 /**
  * Extrae los mensajes de texto entrantes de un payload de webhook de Meta Cloud
  * (entry[].changes[].value.messages[]). Ignora estados de entrega y no-texto.
@@ -32,6 +41,35 @@ export function parseMetaWebhook(payload: any): InboundWhatsapp[] {
     }
   }
   return out;
+}
+
+/**
+ * Extrae el mensaje entrante de un webhook de CHATWOOT (message_created).
+ * Es la via real del cliente: su WhatsApp de cobranzas esta conectado a Chatwoot
+ * y Chatwoot reenvia cada mensaje aqui. Solo interesan mensajes entrantes
+ * (message_type incoming), publicos y con texto; el telefono del cliente viene
+ * en sender.phone_number o en conversation.meta.sender.phone_number.
+ */
+export function parseChatwootWebhook(payload: any): InboundWhatsapp | null {
+  if (payload?.event !== "message_created") return null;
+  if (payload?.message_type !== "incoming" && payload?.message_type !== 0) return null;
+  if (payload?.private) return null;
+  const body = typeof payload?.content === "string" ? payload.content.trim() : "";
+  if (!body) return null;
+  const phoneRaw =
+    payload?.sender?.phone_number ??
+    payload?.conversation?.meta?.sender?.phone_number ??
+    payload?.conversation?.contact_inbox?.source_id ??
+    null;
+  if (!phoneRaw) return null;
+  const id = payload?.id ?? payload?.message?.id;
+  if (id === undefined || id === null) return null;
+  return {
+    providerMessageId: `chatwoot-${id}`,
+    phoneFrom: String(phoneRaw).replace(/^\+/, ""),
+    body: body.slice(0, 2000),
+    timestamp: payload?.created_at ? String(payload.created_at) : undefined
+  };
 }
 
 /**
@@ -71,7 +109,7 @@ export async function persistInboundWhatsapp(message: InboundWhatsapp) {
       payload: { providerMessageId: message.providerMessageId, timestamp: message.timestamp ?? null },
       status: "RECEIVED",
       providerMessageId: message.providerMessageId,
-      sentAt: message.timestamp ? new Date(Number(message.timestamp) * 1000) : new Date()
+      sentAt: parseTimestamp(message.timestamp)
     }
   });
   logger.info({ customerId: customer.id, name: customer.fullName }, "whatsapp-inbound: respuesta del cliente registrada");

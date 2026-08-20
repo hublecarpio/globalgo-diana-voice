@@ -113,9 +113,9 @@ export async function buildApp() {
     if (PUBLIC_ROUTES.has(path) || PUBLIC_PREFIXES.some((p) => path.startsWith(p))) return;
 
     if (WEBHOOK_PREFIXES.some((p) => path.startsWith(p))) {
-      // WhatsApp (Meta) no puede mandar headers custom: la ruta se autovalida
-      // (GET hub.verify_token / POST ?token=) — el gate la deja pasar.
-      if (path.startsWith("/webhooks/whatsapp")) return;
+      // WhatsApp (Meta) y Chatwoot no mandan headers custom: esas rutas se
+      // autovalidan (verify_token / ?token=) — el gate las deja pasar.
+      if (path.startsWith("/webhooks/whatsapp") || path.startsWith("/webhooks/chatwoot")) return;
       // Webhooks: secreto compartido. Sin secreto configurado: fail-closed en
       // produccion, permitido en dev/test (flujos locales y suite legacy).
       const secret = env.RETELL_WEBHOOK_SECRET?.trim();
@@ -1387,6 +1387,27 @@ export async function buildApp() {
     }
     // Meta espera 200 rapido; siempre respondemos ok.
     return { received: messages.length, stored };
+  });
+
+  // --- WhatsApp entrante VIA CHATWOOT (la via real: su WhatsApp de cobranzas ya
+  // esta conectado a Chatwoot). Configurar en Chatwoot > Integraciones > Webhooks:
+  //   URL: https://<api>/webhooks/chatwoot?token=<CHATWOOT_WEBHOOK_TOKEN>
+  //   Evento: message_created
+  app.post("/webhooks/chatwoot", async (request: any) => {
+    const token = env.CHATWOOT_WEBHOOK_TOKEN?.trim();
+    if (!token) {
+      if (env.NODE_ENV === "production") throw new HttpError(503, "Webhook Chatwoot no habilitado");
+    } else if (request.query?.token !== token) {
+      throw new HttpError(401, "Webhook no autorizado");
+    }
+    const { parseChatwootWebhook, persistInboundWhatsapp } = await import("./modules/whatsapp/whatsapp-inbound.service.js");
+    const message = parseChatwootWebhook(request.body);
+    if (!message) return { received: 0, stored: 0 }; // evento no relevante (saliente/privado/sin texto)
+    const row = await persistInboundWhatsapp(message).catch((error) => {
+      app.log.warn({ error }, "chatwoot-inbound: persistencia fallo");
+      return null;
+    });
+    return { received: 1, stored: row ? 1 : 0 };
   });
 
   app.post("/webhooks/retell", async (request, reply) => {

@@ -6,7 +6,7 @@ const prismaMock = vi.hoisted(() => ({
 }));
 vi.mock("../../src/config/database.js", () => ({ prisma: prismaMock }));
 
-import { hasCustomerReplied, parseMetaWebhook, persistInboundWhatsapp } from "../../src/modules/whatsapp/whatsapp-inbound.service.js";
+import { hasCustomerReplied, parseChatwootWebhook, parseMetaWebhook, persistInboundWhatsapp } from "../../src/modules/whatsapp/whatsapp-inbound.service.js";
 import { mergeTimelineEvents } from "../../src/modules/customers/customer-timeline.service.js";
 
 // Payload real (recortado) del webhook de Meta Cloud.
@@ -43,6 +43,40 @@ describe("parseMetaWebhook", () => {
   it("payload vacio/deforme -> lista vacia sin lanzar", () => {
     expect(parseMetaWebhook({})).toEqual([]);
     expect(parseMetaWebhook(null)).toEqual([]);
+  });
+});
+
+describe("parseChatwootWebhook (via real: WhatsApp de cobranzas en Chatwoot)", () => {
+  const INCOMING = {
+    event: "message_created",
+    id: 12345,
+    message_type: "incoming",
+    private: false,
+    content: "Ya pagué por Yape",
+    created_at: "2026-08-20T10:00:00Z",
+    sender: { phone_number: "+51992544801" },
+    conversation: { meta: { sender: { phone_number: "+51992544801" } } }
+  };
+
+  it("mensaje entrante -> InboundWhatsapp con telefono sin + y id chatwoot-*", () => {
+    const m = parseChatwootWebhook(INCOMING);
+    expect(m).toMatchObject({ providerMessageId: "chatwoot-12345", phoneFrom: "51992544801", body: "Ya pagué por Yape" });
+  });
+
+  it("mensajes salientes, privados o sin texto -> null", () => {
+    expect(parseChatwootWebhook({ ...INCOMING, message_type: "outgoing" })).toBeNull();
+    expect(parseChatwootWebhook({ ...INCOMING, private: true })).toBeNull();
+    expect(parseChatwootWebhook({ ...INCOMING, content: "  " })).toBeNull();
+    expect(parseChatwootWebhook({ ...INCOMING, event: "conversation_updated" })).toBeNull();
+  });
+
+  it("acepta message_type numerico 0 (incoming de la API) y telefono solo en conversation.meta", () => {
+    const m = parseChatwootWebhook({ ...INCOMING, message_type: 0, sender: {} });
+    expect(m?.phoneFrom).toBe("51992544801");
+  });
+
+  it("sin telefono en ningun lado -> null", () => {
+    expect(parseChatwootWebhook({ ...INCOMING, sender: {}, conversation: {} })).toBeNull();
   });
 });
 
