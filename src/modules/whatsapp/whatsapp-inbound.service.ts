@@ -83,16 +83,30 @@ export async function persistInboundWhatsapp(message: InboundWhatsapp) {
   if (existing) return null; // reintento de Meta: ya procesado
 
   const phone = normalizeOutboundPhoneNumber(message.phoneFrom);
-  const customer = await prisma.customer.findFirst({
-    where: {
-      OR: [
-        { phoneWhatsapp: { contains: phone.slice(-9) } },
-        { phonePrimary: { contains: phone.slice(-9) } },
-        { phoneSecondary: { contains: phone.slice(-9) } }
-      ]
-    },
-    select: { id: true, fullName: true }
-  });
+  // Match exacto primero (formato E.164 normalizado o tal cual llego); si dos
+  // clientes comparten sufijo, el exacto es deterministico. Sufijo como fallback
+  // para numeros guardados en formato local.
+  const customer =
+    (await prisma.customer.findFirst({
+      where: {
+        OR: [
+          { phoneWhatsapp: { in: [phone, message.phoneFrom] } },
+          { phonePrimary: { in: [phone, message.phoneFrom] } },
+          { phoneSecondary: { in: [phone, message.phoneFrom] } }
+        ]
+      },
+      select: { id: true, fullName: true }
+    })) ??
+    (await prisma.customer.findFirst({
+      where: {
+        OR: [
+          { phoneWhatsapp: { contains: phone.slice(-9) } },
+          { phonePrimary: { contains: phone.slice(-9) } },
+          { phoneSecondary: { contains: phone.slice(-9) } }
+        ]
+      },
+      select: { id: true, fullName: true }
+    }));
   if (!customer) {
     logger.warn({ phoneFrom: message.phoneFrom }, "whatsapp-inbound: mensaje de numero sin cliente asociado; descartado");
     return null;
