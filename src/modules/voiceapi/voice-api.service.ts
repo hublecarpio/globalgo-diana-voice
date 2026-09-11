@@ -124,9 +124,28 @@ export async function createApiCall(input: {
   try {
     await originateAsteriskCall({ phoneNumber: dialNumber, sessionId: session.id });
   } catch (error) {
+    const message = (error as Error)?.message ?? "unknown";
+    // Discriminador del RECHAZO OBSERVADO, por igualdad ESTRICTA del mensaje
+    // completo. Ojo: el throw de ami.client.ts:246-248 se ejecuta para CUALQUIER
+    // response que no sea success/follows (tambien respuesta vacia => fallback
+    // "Asterisk no acepto Originate ..." o mensajes desconocidos), asi que su
+    // sufijo solo identifica el SITIO del throw, no demuestra rechazo. El unico
+    // mensaje que corresponde al rechazo realmente observado del AMI es el
+    // literal "Originate failed" que Asterisk emite al negar el Originate.
+    // Cualquier otro mensaje (fallback del helper, respuesta desconocida,
+    // timeouts, socket) conserva el baseline SIN el endedAt nuevo. Si el literal
+    // cambiara, esto degrada al comportamiento previo (direccion segura).
+    const confirmedRejection = message === `Originate failed para ${dialNumber} via ${env.ASTERISK_TRUNK_ENDPOINT}`;
+    // Comportamiento previo que se CONSERVA (defecto separado, visible y no
+    // resuelto aqui): status="error" y VoiceSession FAILED se escriben tambien
+    // en los caminos ambiguos; solo el endedAt de ApiCall es nuevo y condicionado.
     await prisma.apiCall.update({
       where: { id: call.id },
-      data: { status: "error", disconnectionReason: `originate_failed: ${(error as Error)?.message ?? "unknown"}` }
+      data: {
+        status: "error",
+        disconnectionReason: `originate_failed: ${message}`,
+        ...(confirmedRejection ? { endedAt: new Date() } : {})
+      }
     }).catch(() => undefined);
     await prisma.voiceSession.update({ where: { id: session.id }, data: { status: "FAILED", endedAt: new Date() } }).catch(() => undefined);
     throw Object.assign(new Error("No se pudo originar la llamada"), { status: 502 });

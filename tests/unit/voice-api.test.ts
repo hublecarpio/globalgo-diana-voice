@@ -9,7 +9,17 @@ const prismaMock = vi.hoisted(() => ({
 }));
 vi.mock("../../src/config/database.js", () => ({ prisma: prismaMock }));
 
+// Mocks del transporte: originate controlable por test; preconexion no-op.
+const amiMock = vi.hoisted(() => ({
+  originateAsteriskCall: vi.fn(),
+  normalizeOutboundPhoneNumber: (n: string) => n.replace(/\D/g, "")
+}));
+vi.mock("../../src/modules/asterisk/ami.client.js", () => amiMock);
+vi.mock("../../src/modules/voice/realtime-session.js", () => ({ prepareRealtimeSession: vi.fn() }));
+
+import { env } from "../../src/config/env.js";
 import {
+  createApiCall,
   createApiKey,
   renderAgentPrompt,
   serializeApiCall,
@@ -75,6 +85,96 @@ describe("prompt del agente", () => {
   it("sin apiAgent las tools de cobranza siguen intactas", () => {
     const tools = realtimeToolDefinitions({ customer: {} });
     expect(tools.map((t: any) => t.name)).toContain("validate_identity");
+  });
+});
+
+describe("createApiCall: cierre del rechazo CONFIRMADO sin cerrar en falso lo ambiguo", () => {
+  const AGENT = { id: "a1", name: "Agente", prompt: "x", active: true, voice: null };
+  const DIAL = "51956763583";
+  // El mismo sufijo que construye ami.client.ts:247 con los valores del runtime.
+  // Si el helper cambiara su literal, este test (mockeado) NO lo detectaria: el
+  // discriminador degradaria en produccion al comportamiento previo (sin endedAt).
+  const rechazoDelHelper = () => new Error(`Originate failed para ${DIAL} via ${env.ASTERISK_TRUNK_ENDPOINT}`);
+
+  function armarMocks() {
+    vi.clearAllMocks(); // cada ejecucion cuenta desde cero (permite 2 ejecuciones por test)
+    prismaMock.apiAgent.findUnique.mockResolvedValue(AGENT);
+    prismaMock.voiceSession.create.mockResolvedValue({ id: "sess-1" });
+    prismaMock.voiceSession.update.mockResolvedValue({});
+    prismaMock.apiCall.create.mockImplementation(async ({ data }: any) => ({ ...data }));
+    prismaMock.apiCall.update.mockResolvedValue({});
+  }
+
+  async function ejecutarFallo(error: Error) {
+    armarMocks();
+    amiMock.originateAsteriskCall.mockRejectedValue(error);
+    await expect(createApiCall({ agentId: "a1", toNumber: DIAL })).rejects.toMatchObject({ status: 502 });
+    expect(amiMock.originateAsteriskCall).toHaveBeenCalledTimes(1); // una llamada al transporte, cero reintentos
+    const callUpdate = prismaMock.apiCall.update.mock.calls[0][0].data;
+    const sessionUpdate = prismaMock.voiceSession.update.mock.calls[0][0].data;
+    return { callUpdate, sessionUpdate };
+  }
+
+  it("rechazo real (mensaje del helper) -> endedAt presente, razon integra, sin startedAt inventado", async () => {
+    const { callUpdate, sessionUpdate } = await ejecutarFallo(rechazoDelHelper());
+    expect(callUpdate.status).toBe("error");
+    expect(callUpdate.endedAt).toBeInstanceOf(Date);
+    expect(callUpdate.disconnectionReason).toBe(`originate_failed: Originate failed para ${DIAL} via ${env.ASTERISK_TRUNK_ENDPOINT}`);
+    expect("startedAt" in callUpdate).toBe(false);
+    // Conducta previa conservada en la sesion (no es parte del cambio nuevo).
+    expect(sessionUpdate.status).toBe("FAILED");
+    expect(sessionUpdate.endedAt).toBeInstanceOf(Date);
+  });
+
+  it("fallback del helper (respuesta vacia): 'Asterisk no acepto Originate ...' -> SIN endedAt nuevo", async () => {
+    const { callUpdate } = await ejecutarFallo(new Error(`Asterisk no acepto Originate para ${DIAL} via ${env.ASTERISK_TRUNK_ENDPOINT}`));
+    expect(callUpdate.status).toBe("error");
+    expect("endedAt" in callUpdate).toBe(false);
+    expect(callUpdate.disconnectionReason).toBe(`originate_failed: Asterisk no acepto Originate para ${DIAL} via ${env.ASTERISK_TRUNK_ENDPOINT}`);
+  });
+
+  it("respuesta desconocida con el MISMO sufijo -> SIN endedAt nuevo (el sufijo no prueba rechazo)", async () => {
+    const { callUpdate } = await ejecutarFallo(new Error(`Unknown outcome para ${DIAL} via ${env.ASTERISK_TRUNK_ENDPOINT}`));
+    expect("endedAt" in callUpdate).toBe(false);
+  });
+
+  it("mensaje de rechazo con destino/troncal DISTINTOS -> SIN endedAt nuevo (igualdad estricta)", async () => {
+    const { callUpdate: otroDestino } = await ejecutarFallo(new Error(`Originate failed para 51999999999 via ${env.ASTERISK_TRUNK_ENDPOINT}`));
+    expect("endedAt" in otroDestino).toBe(false);
+    const { callUpdate: otraTroncal } = await ejecutarFallo(new Error(`Originate failed para ${DIAL} via otra-troncal`));
+    expect("endedAt" in otraTroncal).toBe(false);
+  });
+
+  it("timeout AMI literal -> SIN endedAt nuevo (ambiguo: el Originate pudo ejecutarse); resto igual al baseline", async () => {
+    const { callUpdate } = await ejecutarFallo(new Error("Timeout esperando respuesta AMI"));
+    expect(callUpdate.status).toBe("error"); // comportamiento previo, defecto separado visible
+    expect("endedAt" in callUpdate).toBe(false);
+    expect(callUpdate.disconnectionReason).toBe("originate_failed: Timeout esperando respuesta AMI");
+  });
+
+  it("error generico de socket -> SIN endedAt nuevo; razon preservada", async () => {
+    const { callUpdate } = await ejecutarFallo(new Error("read ECONNRESET"));
+    expect(callUpdate.status).toBe("error");
+    expect("endedAt" in callUpdate).toBe(false);
+    expect(callUpdate.disconnectionReason).toBe("originate_failed: read ECONNRESET");
+  });
+
+  it("camino exitoso: registered sin update posterior (no se falsea inicio ni cierre)", async () => {
+    armarMocks();
+    amiMock.originateAsteriskCall.mockResolvedValue({ response: "Success" });
+    const call = await createApiCall({ agentId: "a1", toNumber: DIAL });
+    expect(call.status).toBe("registered");
+    expect(amiMock.originateAsteriskCall).toHaveBeenCalledTimes(1);
+    expect(prismaMock.apiCall.update).not.toHaveBeenCalled();
+    const created = prismaMock.apiCall.create.mock.calls[0][0].data;
+    expect("startedAt" in created).toBe(false);
+    expect("endedAt" in created).toBe(false);
+  });
+
+  it("agente inexistente/inactivo -> 404 sin tocar el transporte", async () => {
+    prismaMock.apiAgent.findUnique.mockResolvedValue(null);
+    await expect(createApiCall({ agentId: "a1", toNumber: DIAL })).rejects.toMatchObject({ status: 404 });
+    expect(amiMock.originateAsteriskCall).not.toHaveBeenCalled();
   });
 });
 
