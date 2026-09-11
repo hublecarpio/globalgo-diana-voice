@@ -6,11 +6,12 @@ import { spokenCount, spokenSoles } from "../conversation/spoken-money.js";
 import { getStageStrategy } from "../conversation/stage.strategy.js";
 import type { CustomerSnapshot } from "../customers/customer.types.js";
 import { shouldUseTrustVote } from "../promises/promise.rules.js";
+import { renderAgentPrompt } from "../voiceapi/voice-api.service.js";
 import { executeToolAction } from "./voice-orchestrator.service.js";
 import type { DianaToolAction } from "./voice.types.js";
 
 export async function loadRealtimeSession(sessionId: string) {
-  return prisma.voiceSession.findUnique({
+  const session = await prisma.voiceSession.findUnique({
     where: { id: sessionId },
     include: {
       customer: {
@@ -40,6 +41,14 @@ export async function loadRealtimeSession(sessionId: string) {
       turns: { orderBy: { createdAt: "asc" } }
     }
   });
+  // Voice API: si la sesion nacio de POST /v1/calls, adjuntar el agente custom.
+  // Con apiAgent presente, prompt y tools son los del agente (no cobranzas).
+  const apiAgentId = (session?.metadata as any)?.apiAgentId;
+  if (session && apiAgentId) {
+    const apiAgent = await prisma.apiAgent.findUnique({ where: { id: String(apiAgentId) } }).catch(() => null);
+    if (apiAgent) (session as any).apiAgent = apiAgent;
+  }
+  return session;
 }
 
 function toSnapshot(customer: any): CustomerSnapshot {
@@ -358,6 +367,17 @@ function buildCustomerDataSection(session: any, data: CustomerSnapshot) {
 }
 
 export function buildRealtimeInstructions(session: any): string {
+  // Voice API: agente custom -> SU prompt (con {{variables}} resueltas) y nada
+  // del guion de cobranzas.
+  if (session.apiAgent) {
+    const variables = (session.metadata as any)?.dynamicVariables ?? null;
+    return [
+      renderAgentPrompt(String(session.apiAgent.prompt ?? ""), variables),
+      "",
+      `Idioma de la conversacion: ${session.apiAgent.language ?? "es"}.`,
+      "Cuando la conversacion haya terminado o el usuario pida cortar, llama a la tool end_call y despidete en una frase corta."
+    ].join("\n");
+  }
   const customer = session.customer;
   if (!customer) {
     return [
@@ -420,7 +440,18 @@ export function buildRealtimeInstructions(session: any): string {
   ].join("\n");
 }
 
-export function realtimeToolDefinitions() {
+export function realtimeToolDefinitions(session?: any) {
+  // Voice API: agente custom -> SOLO tools genericas (nada de cobranzas).
+  if (session?.apiAgent) {
+    return [
+      {
+        type: "function",
+        name: "end_call",
+        description: "Cuelga la llamada cuando la conversacion termino o el usuario pide cortar.",
+        parameters: { type: "object", properties: {}, required: [] }
+      }
+    ];
+  }
   return [
     {
       type: "function",
@@ -674,6 +705,13 @@ export async function semanticBirthDateMatch(customerBirth: Date | string, said:
 export type RealtimeToolResult = { output: string; endCall?: "hangup" | "transfer" };
 
 export async function handleRealtimeTool(session: any, name: string, args: Record<string, any>): Promise<RealtimeToolResult> {
+  // Voice API: agente custom -> unica tool valida es end_call.
+  if (session?.apiAgent) {
+    if (name === "end_call" || name === "finalizar_llamada") {
+      return { output: JSON.stringify({ ok: true, message: "Despidete en una frase corta." }), endCall: "hangup" };
+    }
+    return { output: JSON.stringify({ ok: false, error: "Tool no disponible para este agente." }) };
+  }
   const customer = session.customer;
 
   if (name === "validate_identity") {

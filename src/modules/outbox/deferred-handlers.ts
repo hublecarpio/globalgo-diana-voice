@@ -10,6 +10,7 @@ import type { DeferredHandler, ReconStatus } from "./outbox-drainer.js";
 
 export const DEFERRED_EVENT_WHATSAPP = "WHATSAPP_SEND";
 export const DEFERRED_EVENT_SMS = "SMS_SEND";
+export const DEFERRED_EVENT_API_WEBHOOK = "API_WEBHOOK";
 
 function str(v: unknown): string { return typeof v === "string" ? v : ""; }
 
@@ -28,6 +29,15 @@ export function buildDeferredHandlers(): Record<string, DeferredHandler> {
         return { externalMessageId: (row as any)?.providerMessageId ?? (row as any)?.id ?? null };
       }
       // sin reconcile: Meta no expone pull de estado por wamid (contrato = webhook).
+    },
+    [DEFERRED_EVENT_API_WEBHOOK]: {
+      // Voice API: entrega el evento (call_started/ended/analyzed) al webhook
+      // del agente. Si el endpoint del consumidor falla, el drainer reintenta.
+      dispatch: async (payload) => {
+        const { deliverApiWebhook } = await import("../voiceapi/voice-api.service.js");
+        await deliverApiWebhook(payload as Record<string, any>);
+        return { externalMessageId: null };
+      }
     },
     [DEFERRED_EVENT_SMS]: {
       dispatch: async (payload) => {

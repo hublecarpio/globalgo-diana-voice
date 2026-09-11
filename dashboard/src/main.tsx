@@ -1896,22 +1896,46 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   "agent.presence": "Cambió su presencia"
 };
 
+type ApiKeyRow = { id: string; name: string; prefix: string; active: boolean; lastUsedAt?: string | null; createdAt?: string };
+
 function UsersView() {
   const [users, setUsers] = React.useState<SysUser[]>([]);
   const [audit, setAudit] = React.useState<AuditEntry[]>([]);
   const [form, setForm] = React.useState({ name: "", email: "", password: "", role: "COBRANZA", phoneNumber: "" });
   const [busy, setBusy] = React.useState(false);
   const [message, setMessage] = React.useState<{ ok: boolean; text: string } | null>(null);
+  // Voice API keys (espacio /v1 estilo Retell)
+  const [apiKeys, setApiKeys] = React.useState<ApiKeyRow[]>([]);
+  const [keyName, setKeyName] = React.useState("");
+  const [newToken, setNewToken] = React.useState<string | null>(null);
 
   async function load() {
-    const [u, a] = await Promise.all([
+    const [u, a, k] = await Promise.all([
       getJson<SysUser[]>("/users", []),
-      getJson<{ entries: AuditEntry[] }>("/audit?limit=30", { entries: [] })
+      getJson<{ entries: AuditEntry[] }>("/audit?limit=30", { entries: [] }),
+      getJson<ApiKeyRow[]>("/apikeys", [])
     ]);
     setUsers(Array.isArray(u) ? u : []);
     setAudit(a?.entries ?? []);
+    setApiKeys(Array.isArray(k) ? k : []);
   }
   React.useEffect(() => { load(); }, []);
+
+  async function createKey() {
+    if (!keyName.trim()) return;
+    const result = await postJson<any>("/apikeys", { name: keyName.trim() }, null);
+    if (result?.token) {
+      setNewToken(result.token);
+      setKeyName("");
+      load();
+    }
+  }
+  async function revokeKey(id: string) {
+    try {
+      await fetch(`${apiBase}/apikeys/${id}`, { method: "DELETE", headers: authHeaders() });
+    } catch { /* mejor esfuerzo */ }
+    load();
+  }
 
   async function create() {
     if (!form.name || !form.email || !form.password) { setMessage({ ok: false, text: "Completa nombre, email y contraseña." }); return; }
@@ -1970,6 +1994,37 @@ function UsersView() {
                   <td><span className="pill stage2">{u.role}</span></td>
                   <td>{u.active ? <span className="pill stage1">Activa</span> : <span className="pill stage4">Inactiva</span>}</td>
                   <td><button className="ghostButton" type="button" onClick={() => toggleActive(u)}>{u.active ? "Desactivar" : "Activar"}</button></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section className="panel fullPanel tablePanel">
+        <div className="panelHeader"><div><h2>API keys (Voice API)</h2><p className="muted">Acceso al espacio /v1 (agentes de voz por API, estilo Retell). El token se muestra una sola vez.</p></div><ShieldCheck size={18} /></div>
+        <div style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
+          <input value={keyName} onChange={(e) => setKeyName(e.target.value)} placeholder="Nombre de la integración (ej. CRM ventas)" style={{ flex: 1, minWidth: 220 }} />
+          <button className="primaryButton" type="button" onClick={createKey} disabled={!keyName.trim()}><Plus size={15} /> Crear key</button>
+        </div>
+        {newToken && (
+          <p className="formMessage ok" style={{ wordBreak: "break-all" }}>
+            Copia este token ahora (no se volverá a mostrar): <code>{newToken}</code>
+            <button className="ghostButton" type="button" style={{ marginLeft: 8 }} onClick={() => setNewToken(null)}>Listo</button>
+          </p>
+        )}
+        <div className="tableScroll">
+          <table>
+            <thead><tr><th>Nombre</th><th>Prefijo</th><th>Último uso</th><th>Estado</th><th></th></tr></thead>
+            <tbody>
+              {apiKeys.length === 0 && <tr><td colSpan={5} className="muted">Sin API keys. Crea la primera para usar el Voice API.</td></tr>}
+              {apiKeys.map((k) => (
+                <tr key={k.id}>
+                  <td><strong>{k.name}</strong></td>
+                  <td><code>{k.prefix}…</code></td>
+                  <td className="muted">{k.lastUsedAt ? dateTimeLabel(k.lastUsedAt) : "nunca"}</td>
+                  <td>{k.active ? <span className="pill stage1">Activa</span> : <span className="pill stage4">Revocada</span>}</td>
+                  <td>{k.active && <button className="ghostButton" type="button" onClick={() => revokeKey(k.id)}>Revocar</button>}</td>
                 </tr>
               ))}
             </tbody>

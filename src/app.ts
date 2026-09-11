@@ -131,6 +131,17 @@ export async function buildApp() {
       return;
     }
 
+    // Voice API (/v1/*): autentica por API key (Bearer sk_diana_...), no por JWT.
+    if (path.startsWith("/v1/")) {
+      const auth = String(request.headers.authorization ?? "");
+      const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+      const { verifyApiKey } = await import("./modules/voiceapi/voice-api.service.js");
+      const key = await verifyApiKey(token);
+      if (!key) return reply.status(401).send({ message: "API key invalida o revocada" });
+      request.apiKey = key;
+      return;
+    }
+
     // Token por query para SSE/WS/descargas (EventSource y <a download> no
     // pueden adjuntar el header Authorization).
     const queryToken = (request.query as Record<string, unknown> | undefined)?.token;
@@ -305,6 +316,156 @@ export async function buildApp() {
       .parse(request.query);
     return { entries: await listAudit(query) };
   });
+
+  // ==== VOICE API (espacio white-label estilo Retell; separado de cobranzas) ====
+  // Auth: API key (Bearer sk_diana_...) validada en el gate global. Las keys se
+  // administran con JWT de ADMIN via /apikeys.
+
+  app.post("/apikeys", { preHandler: [(app as any).authorize("users:manage")] }, async (request: any) => {
+    const body = z.object({ name: z.string().trim().min(1) }).parse(request.body);
+    const { createApiKey } = await import("./modules/voiceapi/voice-api.service.js");
+    const key = await createApiKey(body.name, request.user?.sub ?? null);
+    void recordAudit({ request, action: "apikey.create", entityType: "api_key", entityId: key.id, after: { name: key.name, prefix: key.prefix } });
+    // El token completo se devuelve UNA sola vez.
+    return key;
+  });
+
+  app.get("/apikeys", { preHandler: [(app as any).authorize("users:manage")] }, async () => {
+    const keys = await prisma.apiKey.findMany({ orderBy: { createdAt: "asc" } });
+    return keys.map((k) => ({ id: k.id, name: k.name, prefix: k.prefix, active: k.active, lastUsedAt: k.lastUsedAt, createdAt: k.createdAt }));
+  });
+
+  app.delete("/apikeys/:id", { preHandler: [(app as any).authorize("users:manage")] }, async (request: any) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    await prisma.apiKey.update({ where: { id }, data: { active: false } });
+    void recordAudit({ request, action: "apikey.revoke", entityType: "api_key", entityId: id });
+    return { revoked: true };
+  });
+
+  const serializeAgent = (a: any) => ({
+    agent_id: a.id,
+    name: a.name,
+    prompt: a.prompt,
+    language: a.language,
+    voice: a.voice ?? null,
+    webhook_url: a.webhookUrl ?? null,
+    active: a.active,
+    created_at: a.createdAt,
+    updated_at: a.updatedAt
+  });
+
+  const agentBodySchema = z.object({
+    name: z.string().trim().min(1),
+    prompt: z.string().trim().min(10),
+    language: z.string().trim().default("es"),
+    voice: z
+      .object({
+        provider: z.enum(["openai", "elevenlabs"]).optional(),
+        voice_id: z.string().trim().optional(),
+        model: z.string().trim().optional(),
+        speed: z.coerce.number().min(0.25).max(1.5).optional()
+      })
+      .nullable()
+      .optional(),
+    webhook_url: z.string().url().nullable().optional(),
+    webhook_secret: z.string().trim().nullable().optional()
+  });
+
+  app.post("/v1/agents", async (request) => {
+    const body = agentBodySchema.parse(request.body);
+    const agent = await prisma.apiAgent.create({
+      data: {
+        name: body.name,
+        prompt: body.prompt,
+        language: body.language,
+        voice: (body.voice ?? undefined) as object | undefined,
+        webhookUrl: body.webhook_url ?? undefined,
+        webhookSecret: body.webhook_secret ?? undefined
+      }
+    });
+    return serializeAgent(agent);
+  });
+
+  app.get("/v1/agents", async () => {
+    const agents = await prisma.apiAgent.findMany({ where: { active: true }, orderBy: { createdAt: "asc" }, take: 200 });
+    return { agents: agents.map(serializeAgent) };
+  });
+
+  app.get("/v1/agents/:id", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const agent = await prisma.apiAgent.findUnique({ where: { id } });
+    if (!agent) throw new HttpError(404, "agent no encontrado");
+    return serializeAgent(agent);
+  });
+
+  app.patch("/v1/agents/:id", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const body = agentBodySchema.partial().parse(request.body);
+    const data: Record<string, unknown> = {};
+    if (body.name !== undefined) data.name = body.name;
+    if (body.prompt !== undefined) data.prompt = body.prompt;
+    if (body.language !== undefined) data.language = body.language;
+    if (body.voice !== undefined) data.voice = body.voice as object | null;
+    if (body.webhook_url !== undefined) data.webhookUrl = body.webhook_url;
+    if (body.webhook_secret !== undefined) data.webhookSecret = body.webhook_secret;
+    const agent = await prisma.apiAgent.update({ where: { id }, data }).catch(() => null);
+    if (!agent) throw new HttpError(404, "agent no encontrado");
+    return serializeAgent(agent);
+  });
+
+  app.delete("/v1/agents/:id", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    await prisma.apiAgent.update({ where: { id }, data: { active: false } }).catch(() => {
+      throw new HttpError(404, "agent no encontrado");
+    });
+    return { deleted: true };
+  });
+
+  app.post("/v1/calls", async (request) => {
+    const body = z
+      .object({
+        agent_id: z.string().uuid(),
+        to_number: z.string().trim().min(6),
+        metadata: z.record(z.unknown()).optional(),
+        dynamic_variables: z.record(z.unknown()).optional()
+      })
+      .parse(request.body);
+    const { createApiCall, serializeApiCall } = await import("./modules/voiceapi/voice-api.service.js");
+    try {
+      const call = await createApiCall({
+        agentId: body.agent_id,
+        toNumber: body.to_number,
+        metadata: body.metadata,
+        dynamicVariables: body.dynamic_variables
+      });
+      return serializeApiCall(call);
+    } catch (error: any) {
+      throw new HttpError(typeof error?.status === "number" ? error.status : 500, error?.message ?? "Error creando la llamada");
+    }
+  });
+
+  app.get("/v1/calls", async (request) => {
+    const query = z.object({ agent_id: z.string().uuid().optional(), limit: z.coerce.number().int().min(1).max(200).optional() }).parse(request.query);
+    const calls = await prisma.apiCall.findMany({
+      where: query.agent_id ? { agentId: query.agent_id } : undefined,
+      orderBy: { createdAt: "desc" },
+      take: query.limit ?? 50
+    });
+    const { serializeApiCall } = await import("./modules/voiceapi/voice-api.service.js");
+    return { calls: calls.map((c) => serializeApiCall(c)) };
+  });
+
+  app.get("/v1/calls/:id", async (request) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const call = await prisma.apiCall.findUnique({ where: { id } });
+    if (!call) throw new HttpError(404, "call no encontrada");
+    const turns = call.sessionId
+      ? await prisma.voiceTurn.findMany({ where: { sessionId: call.sessionId }, orderBy: { createdAt: "asc" } })
+      : [];
+    const { serializeApiCall } = await import("./modules/voiceapi/voice-api.service.js");
+    return serializeApiCall(call, turns);
+  });
+  // ==== fin VOICE API ====
 
   // Presencia del propio operador (login / pausa / logout de la cola).
   // Fase 6: incluye la llamada ACTIVA que la cola le asigno (screen-pop): el

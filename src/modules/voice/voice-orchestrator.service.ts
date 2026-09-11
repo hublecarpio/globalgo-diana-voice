@@ -645,6 +645,13 @@ export async function finishVoiceSession(sessionId: string, status = "COMPLETED"
   import("./call-closure.service.js")
     .then(({ closeCallBusinessOutcome }) => closeCallBusinessOutcome(session))
     .catch(() => undefined);
+  // Voice API: si la sesion nacio de /v1/calls, cerrar la ApiCall y disparar
+  // call_ended (+transcript) y call_analyzed (resumen). No-op para cobranzas.
+  if ((session.metadata as any)?.apiCallId) {
+    import("../voiceapi/voice-api.service.js")
+      .then(({ closeApiCall }) => closeApiCall(session))
+      .catch(() => undefined);
+  }
   return session;
 }
 

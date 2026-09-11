@@ -358,6 +358,21 @@ export class RealtimeCallSession {
     // Voz elegida en el dashboard (DB sobre env). Resuelta una vez por sesion,
     // antes de abrir el WS -> configure() ya usa la voz correcta. Nunca lanza.
     this.voiceSettings = await getVoiceSettings();
+    // Voice API: el agente custom puede traer SU voz; pisa la global solo para
+    // esta sesion. { provider, voice_id, model, speed } en ApiAgent.voice.
+    const agentVoice = (this.session as any)?.apiAgent?.voice as
+      | { provider?: string; voice_id?: string; model?: string; speed?: number }
+      | null
+      | undefined;
+    if (agentVoice && typeof agentVoice === "object") {
+      if (agentVoice.provider === "elevenlabs" || agentVoice.provider === "openai") this.voiceSettings.tts = agentVoice.provider;
+      if (agentVoice.voice_id) {
+        if (this.voiceSettings.tts === "elevenlabs") this.voiceSettings.elevenVoiceId = agentVoice.voice_id;
+        else { this.voiceSettings.openaiVoice = agentVoice.voice_id; this.voiceSettings.openaiVoiceId = null; }
+      }
+      if (agentVoice.model && this.voiceSettings.tts === "elevenlabs") this.voiceSettings.elevenModel = agentVoice.model;
+      if (typeof agentVoice.speed === "number") this.voiceSettings.speed = Math.min(1.5, Math.max(0.25, agentVoice.speed));
+    }
     this.externalTts = !this.flowMode && this.voiceSettings.tts === "elevenlabs" && isElevenLabsConfigured();
     // La sesion pudo descartarse (TTL/originate fallido) mientras cargaba la DB:
     // sin este guard se abriria un WS a OpenAI que nadie cerraria jamas.
@@ -465,7 +480,7 @@ export class RealtimeCallSession {
           reasoning: { effort: env.OPENAI_REALTIME_REASONING_EFFORT },
           instructions: buildRealtimeInstructions(this.session),
           audio: { input: audioInput },
-          tools: realtimeToolDefinitions(),
+          tools: realtimeToolDefinitions(this.session),
           tool_choice: "auto"
         }
       });
@@ -483,7 +498,7 @@ export class RealtimeCallSession {
           input: audioInput,
           output: buildRealtimeOutputAudioConfig(this.voiceSettings)
         },
-        tools: realtimeToolDefinitions(),
+        tools: realtimeToolDefinitions(this.session),
         tool_choice: "auto"
       }
     });

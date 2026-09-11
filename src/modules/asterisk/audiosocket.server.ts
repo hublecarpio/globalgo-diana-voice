@@ -281,6 +281,12 @@ function processFramedBuffer(socket: net.Socket, chunk: Buffer, state: Connectio
           if (session) state.sessionId = session.id;
           logger.info({ sessionId: state.sessionId, audioSocketUuid: uuid, linked: Boolean(session?.customerId) }, "AudioSocket UUID received");
 
+          // Voice API: si la sesion nacio de POST /v1/calls, marcar contestada y
+          // disparar el webhook call_started (no-op para sesiones de cobranza).
+          import("../voiceapi/voice-api.service.js")
+            .then(({ notifyApiCallAttached }) => notifyApiCallAttached(state.sessionId))
+            .catch(() => undefined);
+
           // Call center bulk: si la sesion pertenece a un grupo, la primera en
           // contestar se puentea al operador humano; las demas se cortan.
           const bulkDecision = await notifyBulkSessionAttached(state.sessionId);
