@@ -791,6 +791,17 @@ export class RealtimeCallSession {
    * final, ambos guardados en this.farewellPollTimer/FinalTimer, con unref() para
    * no bloquear el cierre del proceso, y limpiados en end()/failover()/dispose().
    */
+  /**
+   * ¿Queda algo por sonar? Audio ya encolado en el player, o —con voz custom—
+   * texto pendiente de sintetizar / una sintesis en curso. Se usa para no cortar
+   * la llamada mientras la despedida todavia esta en camino.
+   */
+  hasPendingSpeech(): boolean {
+    if ((this.player?.pendingMs ?? 0) > 0) return true;
+    if (!this.externalTts) return false;
+    return this.ttsStreaming || this.ttsChunkQueue.length > 0 || this.ttsTextBuffer.trim().length > 0;
+  }
+
   private afterFarewell(action: "hangup" | "transfer") {
     if (this.endScheduled || this.closed) {
       this.log.debug({ action }, "afterFarewell ya programado o sesion cerrada; se ignora");
@@ -803,7 +814,10 @@ export class RealtimeCallSession {
         this.clearFarewellTimers();
         return;
       }
-      if ((this.player?.pendingMs ?? 0) > 0 && Date.now() - started < 30_000) return;
+      // Espera tambien la sintesis EN VUELO: con voz custom, tras end_call la
+      // despedida aun se esta generando y el player esta vacio (pendingMs=0)
+      // durante ~1s. Sin este guard se colgaba antes de decirla.
+      if (this.hasPendingSpeech() && Date.now() - started < 30_000) return;
       // Deja de sondear y programa el corte final una sola vez.
       if (this.farewellPollTimer) {
         clearInterval(this.farewellPollTimer);
