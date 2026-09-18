@@ -26,7 +26,7 @@ import { finishVoiceSession, runFailedOutboundFollowUp } from "./voice-orchestra
 import { closeSession as closeListenSession, tapInbound, tapOutbound } from "./live-listen.js";
 import { SessionRecorder } from "./voice-recording.js";
 import { RealtimeFlowRouter, buildFlowSessionConfig, createRealtimeFlowRouter, isFlowMode } from "./realtime-router.js";
-import { isElevenLabsConfigured, synthesizeElevenLabs } from "./elevenlabs.service.js";
+import { isElevenLabsConfigured, splitSpeakableChunks, streamElevenLabs } from "./elevenlabs.service.js";
 import { getVoiceSettings, type ResolvedVoiceSettings } from "./voice-settings.service.js";
 
 const FRAME_AUDIO = 0x10;
@@ -287,6 +287,11 @@ export class RealtimeCallSession {
   private voiceSettings: ResolvedVoiceSettings | null = null;
   private ttsEpoch = 0;
   private ttsAbort: AbortController | null = null;
+  // Streaming de voz custom: texto acumulado sin cerrar frase, cola de frases
+  // pendientes de sintetizar y flag de drenado en curso (preserva el orden).
+  private ttsTextBuffer = "";
+  private ttsChunkQueue: string[] = [];
+  private ttsStreaming = false;
   private flowRouter: RealtimeFlowRouter | null = null;
   private log: ReturnType<typeof logger.child>;
   private recorder: SessionRecorder | null = null;
@@ -546,13 +551,32 @@ export class RealtimeCallSession {
       case "response.audio_transcript.done":
         if (msg.transcript) await persistRealtimeTurn(this.session, { assistantText: msg.transcript });
         break;
+      case "response.output_text.delta":
+      case "response.text.delta":
+        // Voz custom en STREAMING: no esperamos al texto completo. Acumulamos los
+        // deltas y en cuanto hay una frase cerrada la mandamos a sintetizar, de
+        // modo que el audio empieza a sonar mientras el modelo sigue escribiendo.
+        if (this.externalTts && typeof msg.delta === "string" && msg.delta) {
+          this.ttsTextBuffer += msg.delta;
+          // Umbral adaptativo: la PRIMERA frase del turno sale cuanto antes
+          // (es la que fija el TTFB); a partir de ahi ya hay audio sonando que
+          // da margen, asi que se usan trozos mas largos y mejor prosodia.
+          const minChars = this.awaitingFirstAudioDelta ? 25 : 60;
+          const [ready, rest] = splitSpeakableChunks(this.ttsTextBuffer, minChars);
+          this.ttsTextBuffer = rest;
+          for (const chunk of ready) this.enqueueExternalTts(chunk);
+        }
+        break;
       case "response.output_text.done":
       case "response.text.done":
-        // Modo voz custom (ElevenLabs): el modelo emitio texto -> lo persistimos y
-        // lo hablamos con la voz de ElevenLabs.
+        // Cierre del turno: persistimos el texto integro y hablamos el remanente
+        // que no llego a formar frase (o todo, si no hubo deltas).
         if (this.externalTts && typeof msg.text === "string" && msg.text.trim()) {
           await persistRealtimeTurn(this.session, { assistantText: msg.text });
-          await this.speakExternalTts(msg.text);
+          const pending = this.ttsTextBuffer.trim();
+          this.ttsTextBuffer = "";
+          if (pending) this.enqueueExternalTts(pending);
+          else if (!this.ttsChunkQueue.length && !this.ttsStreaming) this.enqueueExternalTts(msg.text);
         }
         break;
       case "response.function_call_arguments.done":
@@ -597,36 +621,65 @@ export class RealtimeCallSession {
   }
 
   /**
-   * Voz custom: sintetiza el texto del modelo con ElevenLabs y lo encola. Captura
-   * la generacion (ttsEpoch); si un barge-in la invalida mientras sintetiza, el
-   * audio no se encola (evita hablar sobre lo ya interrumpido).
+   * Encola una frase para sintetizar y arranca el drenado si no hay otra en
+   * curso. La cola preserva el ORDEN: las frases se sintetizan de una en una,
+   * porque reproducirlas fuera de orden destrozaria la locucion.
    */
-  private async speakExternalTts(text: string) {
-    if (!this.player) return;
-    const epoch = ++this.ttsEpoch;
-    try { this.ttsAbort?.abort(); } catch { /* noop */ }
-    const controller = new AbortController();
-    this.ttsAbort = controller;
-    const startedAt = this.turnStartedAt;
-    const pcm = await synthesizeElevenLabs(text, controller.signal, {
-      voiceId: this.voiceSettings?.elevenVoiceId,
-      model: this.voiceSettings?.elevenModel
-    });
-    if (!pcm || epoch !== this.ttsEpoch || this.closed) return; // barge-in / superado / cerrado
-    if (this.awaitingFirstAudioDelta && startedAt) {
-      this.ttfbSamplesMs.push(Date.now() - startedAt);
-      this.awaitingFirstAudioDelta = false;
+  private enqueueExternalTts(text: string) {
+    const trimmed = text.trim();
+    if (!trimmed || !this.player) return;
+    this.ttsChunkQueue.push(trimmed);
+    if (!this.ttsStreaming) void this.drainExternalTtsQueue();
+  }
+
+  /**
+   * Voz custom en streaming: toma frases de la cola y las sintetiza con
+   * ElevenLabs entregando el audio POR TROZOS al player conforme llega, en vez
+   * de esperar al audio completo (de ahi la caida de TTFB). El epoch invalida el
+   * audio en vuelo tras un barge-in: lo que llegue tarde se descarta.
+   */
+  private async drainExternalTtsQueue() {
+    if (this.ttsStreaming || !this.player) return;
+    this.ttsStreaming = true;
+    try {
+      while (this.ttsChunkQueue.length && !this.closed) {
+        const text = this.ttsChunkQueue.shift() as string;
+        const epoch = this.ttsEpoch;
+        const controller = new AbortController();
+        this.ttsAbort = controller;
+        const startedAt = this.turnStartedAt;
+        this.player.setResponseActive(true);
+        await streamElevenLabs(
+          text,
+          (pcm) => {
+            // Descarta el audio de una generacion ya invalidada (barge-in).
+            if (epoch !== this.ttsEpoch || this.closed || !this.player) return;
+            if (this.awaitingFirstAudioDelta && startedAt) {
+              this.ttfbSamplesMs.push(Date.now() - startedAt);
+              this.awaitingFirstAudioDelta = false;
+            }
+            this.player.enqueue(pcm);
+            this.player.startDraining();
+          },
+          controller.signal,
+          { voiceId: this.voiceSettings?.elevenVoiceId, model: this.voiceSettings?.elevenModel }
+        );
+        if (epoch !== this.ttsEpoch) this.ttsChunkQueue.length = 0; // barge-in: descartar lo pendiente
+      }
+    } finally {
+      this.ttsStreaming = false;
+      this.player?.startDraining();
     }
-    this.player.setResponseActive(true);
-    this.player.enqueue(pcm);
-    this.player.startDraining();
   }
 
   private onSpeechStarted() {
     if (!this.player) return;
-    // Voz custom: barge-in aborta la sintesis en vuelo e invalida su generacion.
+    // Voz custom: barge-in aborta la sintesis en vuelo, invalida su generacion y
+    // tira las frases pendientes (no tiene sentido hablar lo ya interrumpido).
     if (this.externalTts) {
       this.ttsEpoch += 1;
+      this.ttsChunkQueue.length = 0;
+      this.ttsTextBuffer = "";
       try { this.ttsAbort?.abort(); } catch { /* noop */ }
     }
     // Modo signal: con el player totalmente ocioso (nada sonando ni encolado) y
