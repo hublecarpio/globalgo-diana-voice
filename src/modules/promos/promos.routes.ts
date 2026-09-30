@@ -14,6 +14,7 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { env } from "../../config/env.js";
+import { BRAND, CHISPA_DATA_URI, LOGO_DATA_URI } from "./assets/brand.js";
 import { HttpError } from "../../shared/errors/http-error.js";
 import {
   attachClientMeta,
@@ -49,36 +50,63 @@ function paginaCupon(opts: {
   visitId: string | null;
   token: string;
 }): string {
-  // Pagina movil-primero: casi siempre se abre desde WhatsApp en el telefono.
+  // Pagina movil-primero (casi siempre se abre desde WhatsApp) y con la marca
+  // de Global Go: logo oficial incrustado y los dos colores del isotipo.
+  const chispa = CHISPA_DATA_URI
+    ? `<img class="chispa" src="${CHISPA_DATA_URI}" alt="Chispa, de Global Go">`
+    : "";
   return `<!doctype html><html lang="es"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${esc(opts.titulo)}</title>
+<meta name="theme-color" content="${BRAND.azul}">
+<title>${esc(opts.titulo)} | Global Go</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
   font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
-  background:linear-gradient(160deg,#0E5C4F,#0A3D35);color:#fff;padding:24px}
-.card{background:#fff;color:#16262C;border-radius:18px;max-width:420px;width:100%;
-  padding:30px 26px;box-shadow:0 18px 50px rgba(0,0,0,.28);text-align:center}
-.eyebrow{font-size:12px;letter-spacing:.16em;text-transform:uppercase;color:#0E8C86;font-weight:700;margin:0 0 10px}
-h1{font-size:22px;margin:0 0 6px;line-height:1.25}
-.monto{font-size:46px;font-weight:800;color:#0E5C4F;margin:14px 0 2px;letter-spacing:-.02em}
-.cond{background:#F1F7F6;border-radius:12px;padding:14px 16px;font-size:14.5px;line-height:1.5;margin:18px 0;text-align:left}
-.vence{font-size:13px;color:#7A8C91;margin:10px 0 0}
-.no{background:#FDEDED;color:#9A2B2B;border-radius:12px;padding:14px;font-size:14.5px;margin:18px 0}
-.pie{font-size:12px;color:#7A8C91;margin-top:22px;line-height:1.5}
+  background:linear-gradient(150deg,${BRAND.azul} 0%,${BRAND.azulOscuro} 55%,${BRAND.rojoOscuro} 100%);
+  color:${BRAND.tinta};padding:22px}
+.card{background:#fff;border-radius:20px;max-width:420px;width:100%;overflow:hidden;
+  box-shadow:0 20px 55px rgba(0,0,0,.3)}
+.cab{background:#fff;padding:24px 26px 0;text-align:center;position:relative}
+.cab img.logo{width:74px;height:auto;display:block;margin:0 auto}
+.marca{font-size:12px;letter-spacing:.2em;text-transform:uppercase;color:${BRAND.gris};font-weight:700;margin:10px 0 0}
+.barra{height:5px;display:flex;margin-top:18px}
+.barra i{flex:1}.barra i:first-child{background:${BRAND.azul}}.barra i:last-child{background:${BRAND.rojo}}
+.cuerpo{padding:24px 26px 28px;text-align:center}
+h1{font-size:21px;margin:0 0 4px;line-height:1.3;color:${BRAND.tinta}}
+.para{margin:0;color:${BRAND.gris};font-size:14.5px}
+.monto{font-size:52px;font-weight:800;color:${BRAND.azul};margin:16px 0 0;letter-spacing:-.03em;line-height:1}
+.dcto{font-size:12.5px;letter-spacing:.14em;text-transform:uppercase;color:${BRAND.rojo};font-weight:700;margin:4px 0 0}
+.cond{background:#F2F7FB;border-left:4px solid ${BRAND.azul};border-radius:0 12px 12px 0;
+  padding:14px 16px;font-size:14.5px;line-height:1.55;margin:20px 0 0;text-align:left;color:#26383F}
+.vence{font-size:13px;color:${BRAND.gris};margin:12px 0 0}
+.no{background:#FDECEC;color:${BRAND.rojoOscuro};border-radius:12px;padding:15px;font-size:14.5px;margin:18px 0 0}
+.chispa{width:104px;height:auto;display:block;margin:18px auto 0}
+.pie{background:#F7F9FA;border-top:1px solid #E4EAEC;padding:16px 26px;
+  font-size:12px;color:${BRAND.gris};line-height:1.55;text-align:center}
+@media(max-width:380px){.monto{font-size:44px}h1{font-size:19px}}
 </style></head><body>
 <div class="card">
-  <p class="eyebrow">Global Go</p>
-  <h1>${esc(opts.titulo)}</h1>
-  ${opts.nombre ? `<p style="margin:2px 0 0;color:#5C6E74">Para ${esc(opts.nombre)}</p>` : ""}
-  ${opts.usable
-    ? `<div class="monto">${esc(opts.monto)}</div>
-       <div class="cond">${esc(opts.condicion)}</div>
-       ${opts.vence ? `<p class="vence">Válido hasta el ${esc(opts.vence)}</p>` : ""}`
-    : `<div class="no">Este beneficio ya no está disponible: fue usado o venció.</div>`}
-  <p class="pie">Para hacerlo efectivo, comunícate con tu asesor de Global Go.<br>
-  Al abrir este enlace registramos la fecha y el dispositivo desde el que se consultó.</p>
+  <div class="cab">
+    <img class="logo" src="${LOGO_DATA_URI}" alt="Global Go">
+    <p class="marca">Global Go</p>
+    <div class="barra"><i></i><i></i></div>
+  </div>
+  <div class="cuerpo">
+    <h1>${esc(opts.titulo)}</h1>
+    ${opts.nombre ? `<p class="para">Para ${esc(opts.nombre)}</p>` : ""}
+    ${opts.usable
+      ? `<div class="monto">${esc(opts.monto)}</div>
+         <p class="dcto">de descuento</p>
+         <div class="cond">${esc(opts.condicion)}</div>
+         ${opts.vence ? `<p class="vence">Válido hasta el ${esc(opts.vence)}</p>` : ""}
+         ${chispa}`
+      : `<div class="no">Este beneficio ya no está disponible: fue usado o venció.</div>`}
+  </div>
+  <div class="pie">
+    Para hacerlo efectivo, comunícate con tu asesor de Global Go.<br>
+    Al abrir este enlace registramos la fecha y el dispositivo desde el que se consultó.
+  </div>
 </div>
 ${opts.visitId ? `<script>
 // Datos que solo conoce el navegador. Si falla, la pagina funciona igual.
