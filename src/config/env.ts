@@ -90,6 +90,9 @@ const envSchema = z.object({
   SCRIPT_AUDIO_DIR: z.string().default("storage/scripts"),
   VOICE_RECORDING_ENABLED: envBoolean.default(true),
   VOICE_RECORDING_DIR: z.string().default("storage/recordings"),
+  // Base publica para componer recording_url en las respuestas de /v1 y en los
+  // webhooks. Sin configurar, recording_url va como ruta relativa.
+  VOICE_API_PUBLIC_BASE_URL: z.string().url().optional(),
   VOICE_AUDIO_MIN_RMS: z.coerce.number().default(260),
   VOICE_AUDIO_NOISE_MULTIPLIER: z.coerce.number().default(1.8),
   VOICE_AUDIO_SPEECH_START_FRAMES: z.coerce.number().default(2),
@@ -111,7 +114,14 @@ const envSchema = z.object({
   ANALYTICS_ROLLUP_INTERVAL_MS: z.coerce.number().int().positive().default(60_000),
   ANALYTICS_LIVE_CACHE_TTL_SECONDS: z.coerce.number().int().min(1).default(15),
   TRANSFER_NUMBER: z.string().optional(),
-  CALLCENTER_MAX_CONCURRENT: z.coerce.number().int().min(1).max(20).default(3),
+  CALLCENTER_MAX_CONCURRENT: z.coerce.number().int().min(1).max(64).default(3),
+  // Tope de sesiones de voz simultaneas de la app. 0 = SIN limite (conducta
+  // actual). Debe quedar por DEBAJO de los pares RTP publicados: cada pata de
+  // audio contra el troncal consume 2 puertos (RTP + RTCP), asi que
+  // pares = (ASTERISK_RTP_END - ASTERISK_RTP_START + 1) / 2.
+  VOICE_MAX_CONCURRENT_SESSIONS: z.coerce.number().int().min(0).max(64).default(0),
+  // Ventana para no contar sesiones zombis (ACTIVE sin endedAt) en el conteo.
+  VOICE_CONCURRENCY_STALE_MS: z.coerce.number().int().positive().default(900_000),
   CALLCENTER_RING_TIMEOUT_MS: z.coerce.number().default(35_000),
   // Fase A2: modo de marcado bulk por defecto. "queue" pone a cada contestado en
   // ESPERA CON MUSICA (app_queue) hasta que el operador quede libre; nadie se
@@ -119,6 +129,14 @@ const envSchema = z.object({
   CALLCENTER_BULK_MODE: z.enum(["queue", "transfer_first_answer"]).default("queue"),
   // Nombre de la cola de Asterisk (app_queue) a la que se redirige al contestar.
   CALLCENTER_QUEUE_NAME: z.string().default("diana-cobranza"),
+  // Voice API white-label (/v1): kill-switch del marcado saliente. true = conducta
+  // actual (se origina). false = toda peticion a POST /v1/calls se rechaza con 403
+  // sin crear sesion ni llamada (corte de emergencia por API key comprometida).
+  VOICEAPI_DIALING_ENABLED: envBoolean.default(true),
+  // Lista blanca de destinos de /v1 separada por comas. VACIA = sin restriccion
+  // (compatibilidad con lo actual). Se comparan numeros NORMALIZADOS, asi que da
+  // igual escribirlos con +, espacios o guiones: "+51 956 763 583,51999888777".
+  VOICEAPI_ALLOWED_DESTINATIONS: z.string().default(""),
   STT_PROVIDER: z.enum(["auto", "openai", "deepgram"]).default("openai"),
   DEEPGRAM_API_KEY: z.string().optional(),
   DEEPGRAM_STT_MODEL: z.string().default("nova-3"),

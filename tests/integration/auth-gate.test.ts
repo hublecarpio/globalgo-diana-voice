@@ -66,6 +66,17 @@ describe("gate global de autenticacion (default-deny)", () => {
     expect(conSecreto.statusCode).not.toBe(401);
   });
 
+  it("/v1 (Voice API) exige API key por header: ni sin credencial ni con ?token= JWT", async () => {
+    app = await buildAppOnce();
+    const callId = "77777777-7777-4777-8777-777777777777";
+    const sinCredencial = await app.inject({ method: "GET", url: `/v1/calls/${callId}/recording` });
+    expect(sinCredencial.statusCode).toBe(401);
+    // La Voice API NO acepta credenciales por URL (acabarian en logs/Referer).
+    const token = app.jwt.sign({ sub: "u-test", role: "ADMIN", email: "a@test" });
+    const porQuery = await app.inject({ method: "GET", url: `/v1/calls/${callId}/recording?token=${encodeURIComponent(token)}` });
+    expect(porQuery.statusCode).toBe(401);
+  });
+
   it("el token emitido por login expira (lleva exp)", async () => {
     app = await buildAppOnce();
     const token = app.jwt.sign({ sub: "u-test", role: "ADMIN", email: "a@test" });

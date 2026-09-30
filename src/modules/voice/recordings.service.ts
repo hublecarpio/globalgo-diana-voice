@@ -23,6 +23,21 @@ export const RECORDING_KINDS: readonly RecordingKind[] = [
   "bridge"
 ];
 
+/**
+ * Orden de preferencia cuando el consumidor NO pide un kind concreto:
+ * bridge es el unico audio de DOS lados (MixMonitor, solo existe si hubo
+ * operador humano); si no lo hay se sirve la pista del agente (outbound) y
+ * despues la del cliente. NO se mezcla nada: outbound.wav se escribe solo
+ * cuando hay audio que reproducir (sin relleno de silencio), asi que esta
+ * comprimido en el tiempo y un amix produciria una conversacion falsa.
+ */
+export const PREFERRED_RECORDING_ORDER: readonly RecordingKind[] = [
+  "bridge",
+  "outbound",
+  "inbound-raw",
+  "inbound-fed"
+];
+
 const DIANA_KIND_FILES: Record<Exclude<RecordingKind, "bridge">, string> = {
   "inbound-raw": "inbound-raw.wav",
   "inbound-fed": "inbound-fed.wav",
@@ -149,12 +164,53 @@ export function readRecording(
   if (!match) {
     throw new HttpError(404, "Grabacion no encontrada");
   }
-  // Defensa en profundidad: el path resuelto no puede salir de la base.
-  const resolved = path.resolve(match.path);
-  if (resolved !== match.path || !resolved.startsWith(baseDir + path.sep)) {
+  assertInsideBase(match, baseDir);
+  return match;
+}
+
+/** Defensa en profundidad: el path resuelto no puede salir de la base. */
+function assertInsideBase(entry: RecordingEntry, baseDir: string): void {
+  const resolved = path.resolve(entry.path);
+  if (resolved !== entry.path || !resolved.startsWith(baseDir + path.sep)) {
     throw new HttpError(400, "Ruta de grabacion invalida");
   }
-  return match;
+}
+
+/**
+ * Elige la grabacion a servir. Con `kind` delega en readRecording (valida kind
+ * -> 400 y ausencia -> 404). Sin `kind` aplica PREFERRED_RECORDING_ORDER sobre
+ * lo que hay en disco. No duplica el barrido de carpetas: todo sale de
+ * listSessionRecordings.
+ */
+export function pickSessionRecording(
+  sessionId: string,
+  kind?: string | null,
+  options: RecordingLookupOptions = {}
+): RecordingEntry {
+  if (kind) return readRecording(sessionId, kind, options);
+  const baseDir = resolveBaseDir(options);
+  const entries = listSessionRecordings(sessionId, options);
+  for (const preferido of PREFERRED_RECORDING_ORDER) {
+    const match = entries.find((entry) => entry.kind === preferido);
+    if (match) {
+      assertInsideBase(match, baseDir);
+      return match;
+    }
+  }
+  throw new HttpError(404, "Grabacion no encontrada");
+}
+
+/**
+ * ¿Hay alguna grabacion de la sesion? El catch es deliberado: lo usa el
+ * serializador y un sessionId raro o un directorio ilegible nunca debe tumbar
+ * GET /v1/calls/:id ni un webhook.
+ */
+export function hasSessionRecording(sessionId: string, options: RecordingLookupOptions = {}): boolean {
+  try {
+    return listSessionRecordings(sessionId, options).length > 0;
+  } catch {
+    return false;
+  }
 }
 
 /** Stream de lectura de un WAV ya resuelto. */

@@ -203,6 +203,13 @@ export type BulkDialResult = {
 /**
  * Origina las llamadas del grupo con concurrencia acotada
  * (CALLCENTER_MAX_CONCURRENT). No reintenta: una llamada por cliente.
+ *
+ * Dimensionamiento: CALLCENTER_MAX_CONCURRENT debe ser <= pares RTP publicados
+ * menos la reserva de patas de operador. Formula:
+ *   puertos = 2 x (N_llamadas_IA + N_operadores_puenteados) x 1.3
+ * con ASTERISK_RTP_START par y ASTERISK_RTP_END impar (si no, se pierde un par).
+ * Pasarse NO da un fallo limpio: Asterisk contesta sin audio. Ver
+ * docs/plan-concurrencia.md.
  */
 export async function startBulkDial(input: {
   customerIds: string[];

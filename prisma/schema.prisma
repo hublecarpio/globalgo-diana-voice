@@ -469,6 +469,15 @@ model ApiCall {
   status              String    @default("registered")
   metadata            Json?
   dynamicVariables    Json?     @map("dynamic_variables")
+  /// Idempotencia de POST /v1/calls: clave namespaced por API key
+  /// ("<apiKeyId|global>:<clave del consumidor>"). NULL = request sin clave.
+  idempotencyKey      String?   @unique @map("idempotency_key")
+  /// sha256 del payload canonico de la reserva; misma clave con otro payload => 409.
+  requestFingerprint  String?   @map("request_fingerprint")
+  /// Dueno de la llamada: la API key que la creo. Aisla consumidores entre si en
+  /// las lecturas de /v1 (transcripcion, grabacion, eventos). NULL = llamadas
+  /// historicas anteriores a este campo, visibles solo con ?include_legacy.
+  apiKeyId            String?   @map("api_key_id") @db.Uuid
   durationSeconds     Int?      @map("duration_seconds")
   disconnectionReason String?   @map("disconnection_reason")
   summary             String?

@@ -35,12 +35,29 @@ import { smsAdapter } from "./modules/sms/sms.adapter.js";
 import { checkOpenAiStatus, getVoiceProviderStatus, synthesizeSpeech, transcribeAudioBase64 } from "./modules/voice/openai-audio.service.js";
 import { finishVoiceSession, getVoiceRuntimeConfig, originateCustomerAsteriskCall, processVoiceTurn, runFailedOutboundFollowUp, startVoiceSession } from "./modules/voice/voice-orchestrator.service.js";
 import { LISTEN_HEADER, subscribe as subscribeListen } from "./modules/voice/live-listen.js";
-import { listSessionRecordings, openRecordingStream, readRecording, toMp3 } from "./modules/voice/recordings.service.js";
+import { listSessionRecordings, openRecordingStream, pickSessionRecording, readRecording, toMp3 } from "./modules/voice/recordings.service.js";
+import type { RecordingEntry } from "./modules/voice/recordings.service.js";
 import { whatsappAdapter } from "./modules/whatsapp/whatsapp.adapter.js";
 import { CallStatus, UserRole, WhatsappTemplate } from "./shared/domain/enums.js";
 import { HttpError } from "./shared/errors/http-error.js";
 import { registerTraceMiddleware } from "./shared/middleware/trace.js";
 import { maskDni, maskPhone } from "./shared/utils/masking.js";
+
+/**
+ * Envio del audio de una grabacion (unico lugar que sirve audio): lo usan la
+ * ruta interna del CRM y las de la Voice API. Conserva exactamente la conducta
+ * previa: Content-Disposition attachment + wav en stream o mp3 transcodificado.
+ */
+async function sendRecordingReply(reply: any, entry: RecordingEntry, filename: string, format: "wav" | "mp3") {
+  reply.header("Content-Disposition", `attachment; filename="${filename}"`);
+  if (format === "mp3") {
+    const mp3 = await toMp3(entry.path);
+    reply.type("audio/mpeg");
+    return reply.send(mp3);
+  }
+  reply.type("audio/wav");
+  return reply.send(openRecordingStream(entry));
+}
 
 // Fase 0 seguridad: rutas publicas del gate default-deny. Todo lo demas exige JWT.
 const PUBLIC_ROUTES = new Set(["/health", "/ready", "/auth/login"]);
@@ -421,33 +438,60 @@ export async function buildApp() {
     return { deleted: true };
   });
 
-  app.post("/v1/calls", async (request) => {
+  // Idempotencia: la clave (body `idempotency_key` o header `Idempotency-Key`)
+  // se RESERVA en BD antes de marcar. Reintento con la misma clave y el mismo
+  // payload devuelve la llamada ya creada (header x-idempotent-replay) sin
+  // originar; misma clave con payload distinto => 409.
+  app.post("/v1/calls", async (request, reply) => {
     const body = z
       .object({
         agent_id: z.string().uuid(),
         to_number: z.string().trim().min(6),
         metadata: z.record(z.unknown()).optional(),
-        dynamic_variables: z.record(z.unknown()).optional()
+        dynamic_variables: z.record(z.unknown()).optional(),
+        idempotency_key: z.string().trim().min(1).max(255).optional()
       })
       .parse(request.body);
+    const headerKey = typeof request.headers["idempotency-key"] === "string" ? String(request.headers["idempotency-key"]).trim() : "";
+    const idempotencyKey = body.idempotency_key ?? (headerKey || undefined);
     const { createApiCall, serializeApiCall } = await import("./modules/voiceapi/voice-api.service.js");
     try {
       const call = await createApiCall({
         agentId: body.agent_id,
         toNumber: body.to_number,
         metadata: body.metadata,
-        dynamicVariables: body.dynamic_variables
+        dynamicVariables: body.dynamic_variables,
+        idempotencyKey,
+        apiKeyId: (request as any).apiKey?.id ?? null
       });
+      if ((call as any).idempotentReplayed) reply.header("x-idempotent-replay", "true");
       return serializeApiCall(call);
     } catch (error: any) {
       throw new HttpError(typeof error?.status === "number" ? error.status : 500, error?.message ?? "Error creando la llamada");
     }
   });
 
-  app.get("/v1/calls", async (request) => {
+  // Nota: esta lista NO trae recording_url a proposito. Resolver la grabacion
+  // implica un readdir de la base mas stats por cada carpeta yyyy-mm-dd, y a 200
+  // llamadas por request eso son decenas de miles de stat. El campo se publica
+  // en GET /v1/calls/:id y en los webhooks, donde es una sola consulta.
+  // Aislamiento por consumidor: una API key solo ve SUS llamadas. Las filas
+  // historicas (api_key_id NULL, anteriores a este campo) quedan visibles para
+  // no romper integraciones ya existentes; las nuevas siempre llevan dueno.
+  const ownedCallWhere = (request: any, id?: string) => ({
+    ...(id ? { id } : {}),
+    OR: [{ apiKeyId: request.apiKey?.id ?? "" }, { apiKeyId: null }]
+  });
+  const assertOwnedCall = async (request: any, id: string) => {
+    const call = await prisma.apiCall.findFirst({ where: ownedCallWhere(request, id) });
+    if (!call) throw new HttpError(404, "call no encontrada");
+    return call;
+  };
+
+  app.get("/v1/calls", async (request: any) => {
     const query = z.object({ agent_id: z.string().uuid().optional(), limit: z.coerce.number().int().min(1).max(200).optional() }).parse(request.query);
     const calls = await prisma.apiCall.findMany({
-      where: query.agent_id ? { agentId: query.agent_id } : undefined,
+      where: { ...ownedCallWhere(request), ...(query.agent_id ? { agentId: query.agent_id } : {}) },
       orderBy: { createdAt: "desc" },
       take: query.limit ?? 50
     });
@@ -455,15 +499,61 @@ export async function buildApp() {
     return { calls: calls.map((c) => serializeApiCall(c)) };
   });
 
-  app.get("/v1/calls/:id", async (request) => {
+  app.get("/v1/calls/:id", async (request: any) => {
     const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
-    const call = await prisma.apiCall.findUnique({ where: { id } });
-    if (!call) throw new HttpError(404, "call no encontrada");
+    const call = await assertOwnedCall(request, id);
     const turns = call.sessionId
       ? await prisma.voiceTurn.findMany({ where: { sessionId: call.sessionId }, orderBy: { createdAt: "asc" } })
       : [];
-    const { serializeApiCall } = await import("./modules/voiceapi/voice-api.service.js");
-    return serializeApiCall(call, turns);
+    const { serializeApiCall, apiCallRecordingUrl } = await import("./modules/voiceapi/voice-api.service.js");
+    return serializeApiCall(call, turns, { recordingUrl: apiCallRecordingUrl(call) });
+  });
+
+  // Grabaciones disponibles de la llamada (kind + bytes). La llamada existe pero
+  // sin sesion => lista vacia, no 404.
+  app.get("/v1/calls/:id/recordings", async (request: any) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const call = await assertOwnedCall(request, id);
+    if (!call.sessionId) return { call_id: call.id, recordings: [] };
+    return {
+      call_id: call.id,
+      recordings: listSessionRecordings(call.sessionId).map((entry) => ({ kind: entry.kind, bytes: entry.bytes }))
+    };
+  });
+
+  // Descarga del audio. Sin `kind` se aplica el orden de preferencia
+  // (bridge > outbound > inbound-raw > inbound-fed) y se devuelve siempre
+  // X-Recording-Kind para que el consumidor sepa QUE pista recibio: no existe
+  // una mezcla honesta de los dos lados en una llamada 100% IA.
+  // La credencial va por header Bearer sk_diana_*: /v1 NO acepta la API key por
+  // query (acabaria en logs de proxy, historial y Referer).
+  app.get("/v1/calls/:id/recording", async (request: any, reply) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const query = z
+      .object({
+        kind: z.enum(["inbound-raw", "inbound-fed", "outbound", "bridge"]).optional(),
+        format: z.enum(["wav", "mp3"]).default("wav")
+      })
+      .parse(request.query ?? {});
+    // La comprobacion de propiedad ya trae la llamada: no se consulta dos veces
+    // y el disco solo se toca si el portador de la key es el dueno.
+    const call = await assertOwnedCall(request, id);
+    if (!call.sessionId) throw new HttpError(404, "call sin grabacion");
+    const entry = pickSessionRecording(call.sessionId, query.kind);
+    reply.header("X-Recording-Kind", entry.kind);
+    return sendRecordingReply(reply, entry, `${call.id}-${entry.kind}.${query.format}`, query.format);
+  });
+
+  // GET /v1/calls/:id/events — estado de ENTREGA de los webhooks de la llamada.
+  // Solo lectura del outbox por el dedupeKey ya existente (apiwh:<call_id>:<evento>):
+  // no cambia el mecanismo de entrega ni reencola nada.
+  app.get("/v1/calls/:id/events", async (request: any) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    await assertOwnedCall(request, id);
+    const { getApiCallWebhookEvents } = await import("./modules/voiceapi/voice-api.service.js");
+    const view = await getApiCallWebhookEvents(id);
+    if (!view) throw new HttpError(404, "call no encontrada");
+    return view;
   });
   // ==== fin VOICE API ====
 
@@ -753,15 +843,7 @@ export async function buildApp() {
       .object({ kind: z.enum(["inbound-raw", "inbound-fed", "outbound", "bridge"]).default("bridge"), format: z.enum(["wav", "mp3"]).default("wav") })
       .parse(request.query ?? {});
     const entry = readRecording(sessionId, query.kind);
-    const filename = `${sessionId}-${query.kind}.${query.format}`;
-    reply.header("Content-Disposition", `attachment; filename="${filename}"`);
-    if (query.format === "mp3") {
-      const mp3 = await toMp3(entry.path);
-      reply.type("audio/mpeg");
-      return reply.send(mp3);
-    }
-    reply.type("audio/wav");
-    return reply.send(openRecordingStream(entry));
+    return sendRecordingReply(reply, entry, `${sessionId}-${query.kind}.${query.format}`, query.format);
   });
   app.get("/voice/sessions/:sessionId/transcript", async (request, reply) => {
     const { sessionId } = z.object({ sessionId: z.string().uuid() }).parse(request.params);

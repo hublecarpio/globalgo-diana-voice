@@ -17,5 +17,6 @@ voice/*.m4a
 !voice/incoming/.gitkeep
 .codex_deploy_tmp/
 .codex/
+.backups/
 .agents/
 voice-consent-*.wav

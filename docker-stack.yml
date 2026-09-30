@@ -69,7 +69,7 @@ services:
       VOICE_VAD_EAGERNESS: ${VOICE_VAD_EAGERNESS:-medium}
       VOICE_VAD_SILENCE_MS: ${VOICE_VAD_SILENCE_MS:-320}
       VOICE_VAD_THRESHOLD: ${VOICE_VAD_THRESHOLD:-0.42}
-      VOICE_NOISE_REDUCTION: ${VOICE_NOISE_REDUCTION:-far_field}
+      VOICE_NOISE_REDUCTION: ${VOICE_NOISE_REDUCTION:-near_field}
       VOICE_AUDIO_GATE_ENABLED: ${VOICE_AUDIO_GATE_ENABLED:-true}
       VOICE_AUDIO_GATE_MODE: ${VOICE_AUDIO_GATE_MODE:-signal}
       VOICE_RECORDING_ENABLED: ${VOICE_RECORDING_ENABLED:-true}
@@ -91,6 +91,18 @@ services:
       OUTBOUND_MIN_ATTEMPTS: ${OUTBOUND_MIN_ATTEMPTS:-5}
       OUTBOUND_RETRY_DELAYS_SECONDS: ${OUTBOUND_RETRY_DELAYS_SECONDS:-90,300,900,3600}
       TRANSFER_NUMBER: ${TRANSFER_NUMBER:-}
+      # Voice API /v1. Este bloque es una lista EXPLICITA (no hay env_file), asi
+      # que una variable no declarada aqui NO llega al contenedor: sin estas
+      # lineas la lista blanca de destinos quedaria inerte en produccion.
+      VOICEAPI_DIALING_ENABLED: ${VOICEAPI_DIALING_ENABLED:-true}
+      VOICEAPI_ALLOWED_DESTINATIONS: ${VOICEAPI_ALLOWED_DESTINATIONS:-}
+      VOICE_API_PUBLIC_BASE_URL: ${VOICE_API_PUBLIC_BASE_URL:-}
+      VOICE_MAX_CONCURRENT_SESSIONS: ${VOICE_MAX_CONCURRENT_SESSIONS:-0}
+      # Sin esta linea el marcador bulk corria con el default 3 pasara lo que
+      # pasara con el rango RTP: ampliar puertos sin esto no sube nada.
+      CALLCENTER_MAX_CONCURRENT: ${CALLCENTER_MAX_CONCURRENT:-3}
+      CALLCENTER_RING_TIMEOUT_MS: ${CALLCENTER_RING_TIMEOUT_MS:-35000}
+      VOICE_CONCURRENCY_STALE_MS: ${VOICE_CONCURRENCY_STALE_MS:-900000}
       STT_PROVIDER: ${STT_PROVIDER:-openai}
       DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
       DEEPGRAM_STT_MODEL: ${DEEPGRAM_STT_MODEL:-nova-3}
@@ -172,9 +184,9 @@ services:
       ASTERISK_PASSWORD_SECRET: ${ASTERISK_PASSWORD_SECRET:-ASTERISK_SIP_PASSWORD}
       ASTERISK_SIP_PASSWORD: ${ASTERISK_SIP_PASSWORD}
       ASTERISK_EXTERNAL_IP: ${ASTERISK_EXTERNAL_IP:-}
-      ASTERISK_LOCAL_NET: ${ASTERISK_LOCAL_NET:-10.0.0.0/8}
+      ASTERISK_LOCAL_NET: ${ASTERISK_LOCAL_NET:-10.0.0.0/8,172.18.0.0/16}
       ASTERISK_RTP_START: ${ASTERISK_RTP_START:-10000}
-      ASTERISK_RTP_END: ${ASTERISK_RTP_END:-10010}
+      ASTERISK_RTP_END: ${ASTERISK_RTP_END:-10159}
       TRANSFER_NUMBER: ${TRANSFER_NUMBER:-}
     # Mismo volumen que la API (API y Asterisk corren en el mismo nodo Swarm):
     # MixMonitor escribe las grabaciones del puente en /app/storage/recordings/bridge
@@ -190,6 +202,8 @@ services:
         published: 5060
         protocol: tcp
         mode: host
+      # --- RTP 10000-10159: 80 pares = 80 llamadas IA simultaneas
+      # (o 40 puenteadas a operador). Generado con scripts/gen-rtp-ports.sh
       - target: 10000
         published: 10000
         protocol: udp
@@ -232,6 +246,602 @@ services:
         mode: host
       - target: 10010
         published: 10010
+        protocol: udp
+        mode: host
+      - target: 10011
+        published: 10011
+        protocol: udp
+        mode: host
+      - target: 10012
+        published: 10012
+        protocol: udp
+        mode: host
+      - target: 10013
+        published: 10013
+        protocol: udp
+        mode: host
+      - target: 10014
+        published: 10014
+        protocol: udp
+        mode: host
+      - target: 10015
+        published: 10015
+        protocol: udp
+        mode: host
+      - target: 10016
+        published: 10016
+        protocol: udp
+        mode: host
+      - target: 10017
+        published: 10017
+        protocol: udp
+        mode: host
+      - target: 10018
+        published: 10018
+        protocol: udp
+        mode: host
+      - target: 10019
+        published: 10019
+        protocol: udp
+        mode: host
+      - target: 10020
+        published: 10020
+        protocol: udp
+        mode: host
+      - target: 10021
+        published: 10021
+        protocol: udp
+        mode: host
+      - target: 10022
+        published: 10022
+        protocol: udp
+        mode: host
+      - target: 10023
+        published: 10023
+        protocol: udp
+        mode: host
+      - target: 10024
+        published: 10024
+        protocol: udp
+        mode: host
+      - target: 10025
+        published: 10025
+        protocol: udp
+        mode: host
+      - target: 10026
+        published: 10026
+        protocol: udp
+        mode: host
+      - target: 10027
+        published: 10027
+        protocol: udp
+        mode: host
+      - target: 10028
+        published: 10028
+        protocol: udp
+        mode: host
+      - target: 10029
+        published: 10029
+        protocol: udp
+        mode: host
+      - target: 10030
+        published: 10030
+        protocol: udp
+        mode: host
+      - target: 10031
+        published: 10031
+        protocol: udp
+        mode: host
+      - target: 10032
+        published: 10032
+        protocol: udp
+        mode: host
+      - target: 10033
+        published: 10033
+        protocol: udp
+        mode: host
+      - target: 10034
+        published: 10034
+        protocol: udp
+        mode: host
+      - target: 10035
+        published: 10035
+        protocol: udp
+        mode: host
+      - target: 10036
+        published: 10036
+        protocol: udp
+        mode: host
+      - target: 10037
+        published: 10037
+        protocol: udp
+        mode: host
+      - target: 10038
+        published: 10038
+        protocol: udp
+        mode: host
+      - target: 10039
+        published: 10039
+        protocol: udp
+        mode: host
+      - target: 10040
+        published: 10040
+        protocol: udp
+        mode: host
+      - target: 10041
+        published: 10041
+        protocol: udp
+        mode: host
+      - target: 10042
+        published: 10042
+        protocol: udp
+        mode: host
+      - target: 10043
+        published: 10043
+        protocol: udp
+        mode: host
+      - target: 10044
+        published: 10044
+        protocol: udp
+        mode: host
+      - target: 10045
+        published: 10045
+        protocol: udp
+        mode: host
+      - target: 10046
+        published: 10046
+        protocol: udp
+        mode: host
+      - target: 10047
+        published: 10047
+        protocol: udp
+        mode: host
+      - target: 10048
+        published: 10048
+        protocol: udp
+        mode: host
+      - target: 10049
+        published: 10049
+        protocol: udp
+        mode: host
+      - target: 10050
+        published: 10050
+        protocol: udp
+        mode: host
+      - target: 10051
+        published: 10051
+        protocol: udp
+        mode: host
+      - target: 10052
+        published: 10052
+        protocol: udp
+        mode: host
+      - target: 10053
+        published: 10053
+        protocol: udp
+        mode: host
+      - target: 10054
+        published: 10054
+        protocol: udp
+        mode: host
+      - target: 10055
+        published: 10055
+        protocol: udp
+        mode: host
+      - target: 10056
+        published: 10056
+        protocol: udp
+        mode: host
+      - target: 10057
+        published: 10057
+        protocol: udp
+        mode: host
+      - target: 10058
+        published: 10058
+        protocol: udp
+        mode: host
+      - target: 10059
+        published: 10059
+        protocol: udp
+        mode: host
+      - target: 10060
+        published: 10060
+        protocol: udp
+        mode: host
+      - target: 10061
+        published: 10061
+        protocol: udp
+        mode: host
+      - target: 10062
+        published: 10062
+        protocol: udp
+        mode: host
+      - target: 10063
+        published: 10063
+        protocol: udp
+        mode: host
+      - target: 10064
+        published: 10064
+        protocol: udp
+        mode: host
+      - target: 10065
+        published: 10065
+        protocol: udp
+        mode: host
+      - target: 10066
+        published: 10066
+        protocol: udp
+        mode: host
+      - target: 10067
+        published: 10067
+        protocol: udp
+        mode: host
+      - target: 10068
+        published: 10068
+        protocol: udp
+        mode: host
+      - target: 10069
+        published: 10069
+        protocol: udp
+        mode: host
+      - target: 10070
+        published: 10070
+        protocol: udp
+        mode: host
+      - target: 10071
+        published: 10071
+        protocol: udp
+        mode: host
+      - target: 10072
+        published: 10072
+        protocol: udp
+        mode: host
+      - target: 10073
+        published: 10073
+        protocol: udp
+        mode: host
+      - target: 10074
+        published: 10074
+        protocol: udp
+        mode: host
+      - target: 10075
+        published: 10075
+        protocol: udp
+        mode: host
+      - target: 10076
+        published: 10076
+        protocol: udp
+        mode: host
+      - target: 10077
+        published: 10077
+        protocol: udp
+        mode: host
+      - target: 10078
+        published: 10078
+        protocol: udp
+        mode: host
+      - target: 10079
+        published: 10079
+        protocol: udp
+        mode: host
+      - target: 10080
+        published: 10080
+        protocol: udp
+        mode: host
+      - target: 10081
+        published: 10081
+        protocol: udp
+        mode: host
+      - target: 10082
+        published: 10082
+        protocol: udp
+        mode: host
+      - target: 10083
+        published: 10083
+        protocol: udp
+        mode: host
+      - target: 10084
+        published: 10084
+        protocol: udp
+        mode: host
+      - target: 10085
+        published: 10085
+        protocol: udp
+        mode: host
+      - target: 10086
+        published: 10086
+        protocol: udp
+        mode: host
+      - target: 10087
+        published: 10087
+        protocol: udp
+        mode: host
+      - target: 10088
+        published: 10088
+        protocol: udp
+        mode: host
+      - target: 10089
+        published: 10089
+        protocol: udp
+        mode: host
+      - target: 10090
+        published: 10090
+        protocol: udp
+        mode: host
+      - target: 10091
+        published: 10091
+        protocol: udp
+        mode: host
+      - target: 10092
+        published: 10092
+        protocol: udp
+        mode: host
+      - target: 10093
+        published: 10093
+        protocol: udp
+        mode: host
+      - target: 10094
+        published: 10094
+        protocol: udp
+        mode: host
+      - target: 10095
+        published: 10095
+        protocol: udp
+        mode: host
+      - target: 10096
+        published: 10096
+        protocol: udp
+        mode: host
+      - target: 10097
+        published: 10097
+        protocol: udp
+        mode: host
+      - target: 10098
+        published: 10098
+        protocol: udp
+        mode: host
+      - target: 10099
+        published: 10099
+        protocol: udp
+        mode: host
+      - target: 10100
+        published: 10100
+        protocol: udp
+        mode: host
+      - target: 10101
+        published: 10101
+        protocol: udp
+        mode: host
+      - target: 10102
+        published: 10102
+        protocol: udp
+        mode: host
+      - target: 10103
+        published: 10103
+        protocol: udp
+        mode: host
+      - target: 10104
+        published: 10104
+        protocol: udp
+        mode: host
+      - target: 10105
+        published: 10105
+        protocol: udp
+        mode: host
+      - target: 10106
+        published: 10106
+        protocol: udp
+        mode: host
+      - target: 10107
+        published: 10107
+        protocol: udp
+        mode: host
+      - target: 10108
+        published: 10108
+        protocol: udp
+        mode: host
+      - target: 10109
+        published: 10109
+        protocol: udp
+        mode: host
+      - target: 10110
+        published: 10110
+        protocol: udp
+        mode: host
+      - target: 10111
+        published: 10111
+        protocol: udp
+        mode: host
+      - target: 10112
+        published: 10112
+        protocol: udp
+        mode: host
+      - target: 10113
+        published: 10113
+        protocol: udp
+        mode: host
+      - target: 10114
+        published: 10114
+        protocol: udp
+        mode: host
+      - target: 10115
+        published: 10115
+        protocol: udp
+        mode: host
+      - target: 10116
+        published: 10116
+        protocol: udp
+        mode: host
+      - target: 10117
+        published: 10117
+        protocol: udp
+        mode: host
+      - target: 10118
+        published: 10118
+        protocol: udp
+        mode: host
+      - target: 10119
+        published: 10119
+        protocol: udp
+        mode: host
+      - target: 10120
+        published: 10120
+        protocol: udp
+        mode: host
+      - target: 10121
+        published: 10121
+        protocol: udp
+        mode: host
+      - target: 10122
+        published: 10122
+        protocol: udp
+        mode: host
+      - target: 10123
+        published: 10123
+        protocol: udp
+        mode: host
+      - target: 10124
+        published: 10124
+        protocol: udp
+        mode: host
+      - target: 10125
+        published: 10125
+        protocol: udp
+        mode: host
+      - target: 10126
+        published: 10126
+        protocol: udp
+        mode: host
+      - target: 10127
+        published: 10127
+        protocol: udp
+        mode: host
+      - target: 10128
+        published: 10128
+        protocol: udp
+        mode: host
+      - target: 10129
+        published: 10129
+        protocol: udp
+        mode: host
+      - target: 10130
+        published: 10130
+        protocol: udp
+        mode: host
+      - target: 10131
+        published: 10131
+        protocol: udp
+        mode: host
+      - target: 10132
+        published: 10132
+        protocol: udp
+        mode: host
+      - target: 10133
+        published: 10133
+        protocol: udp
+        mode: host
+      - target: 10134
+        published: 10134
+        protocol: udp
+        mode: host
+      - target: 10135
+        published: 10135
+        protocol: udp
+        mode: host
+      - target: 10136
+        published: 10136
+        protocol: udp
+        mode: host
+      - target: 10137
+        published: 10137
+        protocol: udp
+        mode: host
+      - target: 10138
+        published: 10138
+        protocol: udp
+        mode: host
+      - target: 10139
+        published: 10139
+        protocol: udp
+        mode: host
+      - target: 10140
+        published: 10140
+        protocol: udp
+        mode: host
+      - target: 10141
+        published: 10141
+        protocol: udp
+        mode: host
+      - target: 10142
+        published: 10142
+        protocol: udp
+        mode: host
+      - target: 10143
+        published: 10143
+        protocol: udp
+        mode: host
+      - target: 10144
+        published: 10144
+        protocol: udp
+        mode: host
+      - target: 10145
+        published: 10145
+        protocol: udp
+        mode: host
+      - target: 10146
+        published: 10146
+        protocol: udp
+        mode: host
+      - target: 10147
+        published: 10147
+        protocol: udp
+        mode: host
+      - target: 10148
+        published: 10148
+        protocol: udp
+        mode: host
+      - target: 10149
+        published: 10149
+        protocol: udp
+        mode: host
+      - target: 10150
+        published: 10150
+        protocol: udp
+        mode: host
+      - target: 10151
+        published: 10151
+        protocol: udp
+        mode: host
+      - target: 10152
+        published: 10152
+        protocol: udp
+        mode: host
+      - target: 10153
+        published: 10153
+        protocol: udp
+        mode: host
+      - target: 10154
+        published: 10154
+        protocol: udp
+        mode: host
+      - target: 10155
+        published: 10155
+        protocol: udp
+        mode: host
+      - target: 10156
+        published: 10156
+        protocol: udp
+        mode: host
+      - target: 10157
+        published: 10157
+        protocol: udp
+        mode: host
+      - target: 10158
+        published: 10158
+        protocol: udp
+        mode: host
+      - target: 10159
+        published: 10159
         protocol: udp
         mode: host
     networks: [diana]

@@ -3,7 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  PREFERRED_RECORDING_ORDER,
+  RECORDING_KINDS,
+  hasSessionRecording,
   listSessionRecordings,
+  pickSessionRecording,
   readRecording,
   toMp3
 } from "../../src/modules/voice/recordings.service.js";
@@ -84,6 +88,50 @@ describe("recordings.service", () => {
   it("readRecording lanza 404 cuando el kind no existe en disco", () => {
     fs.rmSync(path.join(baseDir, "bridge"), { recursive: true, force: true });
     expect(() => readRecording(SESSION_ID, "bridge", { baseDir })).toThrowError(/no encontrada/i);
+  });
+
+  it("pickSessionRecording sin kind prefiere bridge y degrada por el orden", () => {
+    expect(pickSessionRecording(SESSION_ID, undefined, { baseDir }).kind).toBe("bridge");
+    fs.rmSync(path.join(baseDir, "bridge"), { recursive: true, force: true });
+    expect(pickSessionRecording(SESSION_ID, null, { baseDir }).kind).toBe("outbound");
+    fs.rmSync(path.join(baseDir, "2026-07-27", SESSION_ID, "outbound.wav"), { force: true });
+    expect(pickSessionRecording(SESSION_ID, "", { baseDir }).kind).toBe("inbound-raw");
+  });
+
+  it("pickSessionRecording sin archivos -> 404 (mismo contrato que readRecording)", () => {
+    expect(() => pickSessionRecording("99999999-0000-0000-0000-000000000000", undefined, { baseDir })).toThrowError(
+      /no encontrada/i
+    );
+    try {
+      pickSessionRecording("99999999-0000-0000-0000-000000000000", undefined, { baseDir });
+    } catch (error: any) {
+      expect(error.statusCode).toBe(404);
+    }
+  });
+
+  it("pickSessionRecording con kind explicito manda sobre la preferencia", () => {
+    expect(pickSessionRecording(SESSION_ID, "inbound-raw", { baseDir }).kind).toBe("inbound-raw");
+  });
+
+  it("pickSessionRecording valida kind (400) y traversal (400) con y sin kind", () => {
+    try {
+      pickSessionRecording(SESSION_ID, "nope", { baseDir });
+      throw new Error("deberia haber lanzado");
+    } catch (error: any) {
+      expect(error.statusCode).toBe(400);
+    }
+    expect(() => pickSessionRecording("../secret", "bridge", { baseDir })).toThrow();
+    expect(() => pickSessionRecording("../secret", undefined, { baseDir })).toThrow();
+  });
+
+  it("PREFERRED_RECORDING_ORDER cubre exactamente los kinds soportados", () => {
+    expect([...PREFERRED_RECORDING_ORDER].sort()).toEqual([...RECORDING_KINDS].sort());
+  });
+
+  it("hasSessionRecording: true con archivos, false sin ellos y false (sin lanzar) con traversal", () => {
+    expect(hasSessionRecording(SESSION_ID, { baseDir })).toBe(true);
+    expect(hasSessionRecording("99999999-0000-0000-0000-000000000000", { baseDir })).toBe(false);
+    expect(hasSessionRecording("../secret", { baseDir })).toBe(false);
   });
 
   it("toMp3 transcodifica un WAV a MP3", async () => {
