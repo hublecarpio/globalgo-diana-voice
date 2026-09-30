@@ -824,3 +824,57 @@ model RollupCursor {
 
   @@map("rollup_cursors")
 }
+
+/// ---------------------------------------------------------------------------
+/// MODULO PROMOS (aislado y desmontable).
+/// Tablas con prefijo promo_ y SIN claves foraneas hacia cobranzas: la relacion
+/// con el cliente es una referencia blanda (customer_id). Asi el modulo se puede
+/// apagar (PROMOS_ENABLED=false) o eliminar sin romper nada del resto.
+/// ---------------------------------------------------------------------------
+
+/// Cupon nominal emitido a un cliente. El token viaja en la URL publica.
+model PromoCoupon {
+  id            String       @id @default(uuid()) @db.Uuid
+  token         String       @unique
+  /// Referencia BLANDA al cliente (sin FK a proposito, ver cabecera del modulo).
+  customerId    String?      @map("customer_id") @db.Uuid
+  customerName  String?      @map("customer_name")
+  amount        Decimal      @db.Decimal(12, 2)
+  currency      String       @default("PEN")
+  /// Condicion en texto plano, tal como se le muestra al cliente.
+  condition     String
+  expiresAt     DateTime?    @map("expires_at")
+  /// issued | viewed | redeemed | expired
+  status        String       @default("issued")
+  firstViewedAt DateTime?    @map("first_viewed_at")
+  redeemedAt    DateTime?    @map("redeemed_at")
+  createdBy     String?      @map("created_by") @db.Uuid
+  createdAt     DateTime     @default(now()) @map("created_at")
+  updatedAt     DateTime     @updatedAt @map("updated_at")
+  visits        PromoVisit[]
+
+  @@index([customerId])
+  @@index([status])
+  @@map("promo_coupons")
+}
+
+/// Una apertura del enlace. Se guarda una fila por visita (no se sobrescribe),
+/// para poder ver cuantas veces y desde donde lo abrio.
+model PromoVisit {
+  id         String      @id @default(uuid()) @db.Uuid
+  couponId   String      @map("coupon_id") @db.Uuid
+  ipAddress  String?     @map("ip_address")
+  userAgent  String?     @map("user_agent")
+  referrer   String?
+  language   String?
+  deviceType String?     @map("device_type")
+  os         String?
+  browser    String?
+  /// Datos del navegador enviados por el beacon (pantalla, zona horaria...).
+  clientMeta Json?       @map("client_meta")
+  createdAt  DateTime    @default(now()) @map("created_at")
+  coupon     PromoCoupon @relation(fields: [couponId], references: [id], onDelete: Cascade)
+
+  @@index([couponId, createdAt])
+  @@map("promo_visits")
+}

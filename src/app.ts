@@ -61,7 +61,7 @@ async function sendRecordingReply(reply: any, entry: RecordingEntry, filename: s
 
 // Fase 0 seguridad: rutas publicas del gate default-deny. Todo lo demas exige JWT.
 const PUBLIC_ROUTES = new Set(["/health", "/ready", "/auth/login"]);
-const PUBLIC_PREFIXES = ["/docs"];
+const PUBLIC_PREFIXES = ["/docs", "/p/"]; // /p/ = enlaces publicos del modulo promos
 // Webhooks: no llevan JWT; se validan por secreto compartido (x-webhook-secret).
 const WEBHOOK_PREFIXES = ["/webhooks/", "/retell/functions/"];
 
@@ -98,6 +98,14 @@ export async function buildApp() {
   });
   await app.register(swaggerUi, { routePrefix: "/docs" });
   await registerTraceMiddleware(app);
+
+  // MODULO PROMOS (opcional y desmontable): con PROMOS_ENABLED=false no se
+  // registra ninguna de sus rutas. Quitarlo del todo = borrar estas 4 lineas
+  // y la carpeta src/modules/promos/.
+  if (env.PROMOS_ENABLED) {
+    const { promoRoutes } = await import("./modules/promos/promos.routes.js");
+    await app.register(promoRoutes);
+  }
 
   // Fase B0: plugin de analitica (rollups + cache). Rutas /analytics/*.
   const { analyticsRoutes } = await import("./modules/analytics/analytics.routes.js");

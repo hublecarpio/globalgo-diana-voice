@@ -39,6 +39,10 @@ const envSchema = z.object({
   // Gate global default-deny de la API. true = toda ruta no publica exige JWT.
   // Solo apagar en emergencias o tests legacy (los tests nuevos lo cubren activado).
   API_AUTH_ENFORCED: envBoolean.default(true),
+  // --- MODULO PROMOS (aislado). false = el modulo NI SIQUIERA se registra. ---
+  PROMOS_ENABLED: envBoolean.default(false),
+  /// Base publica del enlace del cupon (lo que se le manda al cliente).
+  PROMOS_PUBLIC_BASE_URL: z.string().default("https://dianaapi.globalgo.site"),
   RETELL_API_KEY: z.string().optional(),
   // Fase 7 WhatsApp entrante: token de verificacion del webhook de Meta. El GET de
   // verificacion lo compara con hub.verify_token; el POST exige ?token=<este valor>
