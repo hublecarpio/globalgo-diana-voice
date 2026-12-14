@@ -67,15 +67,23 @@ docker compose up --build
    (un `up -d` NO reconstruye). Verifica el código dentro del contenedor con grep.
 7. Llamadas a números reales = acción del mundo real: que las pida el usuario explícitamente.
 
-## Estado actual (2026-06-15)
+## Estado actual (2026-12-14)
 
-- ✅ Integración voz realtime completa. `npm run build` OK. **33 tests verdes**.
-- ✅ Repo en `https://github.com/hublecarpio/globalgo-diana-voice` (rama `main`).
-- ⏳ **PENDIENTE: prueba de llamada real con el motor nuevo** (requiere SIP trunk + OpenAI con cuota;
-  solo se valida en servidor). El código compila pero NO está probado en llamada en vivo todavía.
-- ⏳ **PENDIENTE: despliegue en servidor 24/7 (Docker Swarm)** — ver siguiente sección.
+- ✅ **Carpeta única**: `/root/globalgo-diana-voice` es el repo de trabajo y la fuente de los deploys.
+  `/root/APP_DIANA` es solo un symlink hacia aquí (lo usan los scripts `/root/deploy-*.sh`).
+  La carpeta vieja quedó archivada en `/root/_archivo/`.
+- ✅ Remoto: `git@github.com:hublecarpio/globalgo-diana-voice.git`, push con la llave
+  `/root/.ssh/id_ed25519_diana` (ya configurada en `core.sshCommand` del repo).
+- ✅ **Desplegado en Swarm** (stack `diana`: api, asterisk, dashboard, postgres, redis) detrás de
+  Traefik: API `https://dianaapi.globalgo.site`, panel `https://diana.globalgo.site`.
+  Trunk SIP `conecta-bit.3nx.co` registrado. Volúmenes con nombre (`diana-storage`, etc.).
+- ✅ **Voice API** (`/v1/agents`, `/v1/calls`, auth `Bearer sk_diana_*`, keys vía `POST /apikeys`):
+  agentes custom con prompt `{{variables}}`, voz propia y webhook. Solo tienen la tool `end_call`.
+- ⚠️ **Allowlist de destinos NO activo**: el servicio define `VOICE_API_DESTINATION_ALLOWLIST` /
+  `VOICE_API_DISPATCH_ENABLED`, pero el código lee `VOICEAPI_ALLOWED_DESTINATIONS` /
+  `VOICEAPI_DIALING_ENABLED` → hoy la Voice API puede marcar a cualquier número.
 
-## Despliegue en servidor 24/7 (Swarm) — lo que se espera hacer
+## Despliegue en servidor 24/7 (Swarm) — referencia (ya hecho una vez)
 
 1. Completar `.env` en el servidor (copiar de `.env.example`): `OPENAI_API_KEY`, `ASTERISK_SIP_PASSWORD`,
    `ASTERISK_AMI_PASSWORD`, `JWT_SECRET`, `POSTGRES_PASSWORD`, y revisar `ASTERISK_*` del trunk
