@@ -161,7 +161,7 @@ const envSchema = z.object({
   ASTERISK_AUDIOSOCKET_TARGET: z.string().default("127.0.0.1:9092"),
   ASTERISK_ALIAS: z.string().default("GINA2"),
   ASTERISK_ACCOUNT: z.string().default("51904341408"),
-  ASTERISK_URI: z.string().default("ia.conecta-bit.com"),
+  ASTERISK_URI: z.string().default("conecta-bit.3nx.co"),
   ASTERISK_CALLER_ID: z.string().default("51904341408"),
   // Pool de DIDs de salida separados por coma para rotar el caller ID por
   // llamada (evita bloqueos por sobreuso de un solo numero). Vacio = un solo numero.

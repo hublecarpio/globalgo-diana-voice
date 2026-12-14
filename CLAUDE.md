@@ -79,7 +79,7 @@ docker compose up --build
 
 1. Completar `.env` en el servidor (copiar de `.env.example`): `OPENAI_API_KEY`, `ASTERISK_SIP_PASSWORD`,
    `ASTERISK_AMI_PASSWORD`, `JWT_SECRET`, `POSTGRES_PASSWORD`, y revisar `ASTERISK_*` del trunk
-   (proveedor `ia.conecta-bit.com`).
+   (proveedor `conecta-bit.3nx.co`).
 2. Build + push de 3 imágenes al registry **Docker Hub `iamhuble`**:
    `iamhuble/diana-api`, `iamhuble/diana-asterisk`, `iamhuble/diana-dashboard` (comandos en la cabecera
    de `docker-stack.yml`).

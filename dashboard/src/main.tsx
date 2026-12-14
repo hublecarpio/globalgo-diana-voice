@@ -506,7 +506,7 @@ function VoiceView({ customers, voiceConfig, voiceSessions, roles, openAiStatus,
           <div className="settingsGrid compact">
             <div><strong>Alias</strong><span>{account?.alias ?? "GINA2"}</span></div>
             <div><strong>Numero</strong><span>{account?.accountNumber ?? "51904341408"}</span></div>
-            <div><strong>URI</strong><span>{account?.sipUri ?? "ia.conecta-bit.com"}</span></div>
+            <div><strong>URI</strong><span>{account?.sipUri ?? "conecta-bit.3nx.co"}</span></div>
             <div><strong>SIP</strong><span>{account?.allowSip ? "Permitido" : "Bloqueado"}</span></div>
             <div><strong>Interconexion</strong><span>{account?.allowInterconnection ? "Activa" : "Inactiva"}</span></div>
             <div><strong>Secreto</strong><span>{account?.passwordSecret ?? "ASTERISK_SIP_PASSWORD"}</span></div>

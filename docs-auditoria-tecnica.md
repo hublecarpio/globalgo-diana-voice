@@ -27,7 +27,7 @@ descriptores AMI, split-brain Redis↔memoria, y ceguera de observabilidad. Deta
 ### 1.1 Componentes y transporte
 
 ```
-   PSTN / SIP trunk (ia.conecta-bit.com, alaw/ulaw 8kHz)
+   PSTN / SIP trunk (conecta-bit.3nx.co, alaw/ulaw 8kHz)
         │  SIP/RTP
         ▼
    ┌─────────────────────── Asterisk 20 (1 instancia, pin a nodo) ───────────────────────┐

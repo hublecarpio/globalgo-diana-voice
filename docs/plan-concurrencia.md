@@ -86,7 +86,7 @@ existe; hay que pedirlo explicitamente.
 1. **Firewall**: abrir `10011-10049/udp` en el nodo/proveedor. Si el rango se
    amplia y el firewall no, el fallo es el peor posible: la llamada se contesta
    **sin audio** y el cliente cuelga.
-2. **Troncal**: confirmar con `ia.conecta-bit.com` el maximo de canales
+2. **Troncal**: confirmar con `conecta-bit.3nx.co` el maximo de canales
    simultaneos contratados. Si el troncal permite 5-10, ampliar RTP no sube nada
    (las extra se rechazan con 503).
 3. **Cuota de OpenAI Realtime**: 12 sesiones simultaneas = 12x el gasto por

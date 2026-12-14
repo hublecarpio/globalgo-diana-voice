@@ -98,7 +98,7 @@ function seedDb() {
     alias: "GINA2",
     provider: "ASTERISK",
     accountNumber: "51904341408",
-    sipUri: "ia.conecta-bit.com",
+    sipUri: "conecta-bit.3nx.co",
     callerIds: ["51904341408"],
     passwordSecret: "ASTERISK_SIP_PASSWORD",
     allowSip: true,
